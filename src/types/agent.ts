@@ -1,0 +1,281 @@
+/**
+ * Agent 核心类型定义模块
+ * 定义 Agent 系统内部使用的接口和类型
+ */
+
+import type { Tool } from './api.js';
+import type { ZodSchema } from 'zod';
+
+/**
+ * Agent 工具接口
+ * 定义可在 Agent 中注册和执行的工具
+ */
+export interface AgentTool {
+  /** 工具唯一名称，用于标识和调用 */
+  name: string;
+  
+  /** 工具功能描述，帮助 AI 决定何时使用 */
+  description: string;
+  
+  /** 参数定义映射，键为参数名，值为参数 schema */
+  parameters: Record<string, ParameterSchema>;
+  
+  /**
+   * Zod 验证 schema，用于参数类型验证
+   * 如果提供，将在执行前验证参数
+   */
+  inputSchema?: ZodSchema;
+  
+  /**
+   * 执行工具的逻辑函数
+   * @param args - 从 AI 解析出的参数对象
+   * @param context - 工具执行上下文
+   * @returns 工具执行结果，包含成功状态和数据
+   */
+  execute: (args: Record<string, unknown>, context?: ToolExecutionContext) => Promise<ToolResult>;
+  
+  /**
+   * 自定义参数验证（可选）
+   * 在 schema 验证之后执行，用于业务逻辑验证
+   */
+  validateInput?: (args: Record<string, unknown>) => Promise<ValidationResult | null>;
+}
+
+/**
+ * 工具执行上下文
+ * 提供工具执行时的环境信息
+ */
+export interface ToolExecutionContext {
+  /** 工具调用 ID */
+  toolCallId?: string;
+  /** 当前会话 ID */
+  sessionId?: string;
+  /** 是否为重试调用 */
+  isRetry?: boolean;
+  /** 重试次数 */
+  retryCount?: number;
+  /** 取消信号 */
+  abortSignal?: AbortSignal;
+  /** 标准输出流式回调 */
+  onStdout?: (data: string) => void;
+  /** 标准错误流式回调 */
+  onStderr?: (data: string) => void;
+}
+
+/**
+ * 参数验证结果
+ */
+export interface ValidationResult {
+  /** 验证是否通过 */
+  valid: boolean;
+  /** 验证失败时的错误信息 */
+  message?: string;
+  /** 错误代码 */
+  errorCode?: string;
+}
+
+/**
+ * 参数 Schema（扩展版）
+ * 在 API 版本基础上增加默认值支持
+ */
+export interface ParameterSchema {
+  /** 参数数据类型 */
+  type: string;
+  
+  /** 参数说明 */
+  description?: string;
+  
+  /** 可选枚举值 */
+  enum?: string[];
+  
+  /** 默认值，当参数未提供时使用 */
+  default?: unknown;
+  
+  /** 是否为必需参数 */
+  required?: boolean;
+}
+
+/**
+ * 工具执行结果
+ * 封装工具调用的返回数据或错误信息
+ */
+export interface ToolResult {
+  /** 执行是否成功 */
+  success: boolean;
+  
+  /** 返回的数据，可以是任意类型 */
+  data: unknown;
+  
+  /** 错误信息，仅在失败时提供 */
+  error?: string;
+  
+  /** 错误是否可重试 */
+  retryable?: boolean;
+}
+
+/**
+ * 工具执行选项
+ */
+export interface ToolExecutionOptions {
+  /** 执行超时时间（毫秒），默认 30000 */
+  timeout?: number;
+  /** 最大重试次数，默认 0 */
+  maxRetries?: number;
+  /** 重试间隔（毫秒），默认 1000 */
+  retryDelay?: number;
+  /** 取消信号 */
+  abortSignal?: AbortSignal;
+  /** 标准输出流式回调 */
+  onStdout?: (data: string) => void;
+  /** 标准错误流式回调 */
+  onStderr?: (data: string) => void;
+}
+
+/**
+ * 工具注册表接口
+ * 管理工具的注册、查找和转换
+ */
+export interface ToolRegistry {
+  register(tool: AgentTool): void;
+  unregister(name: string): void;
+  get(name: string): AgentTool | undefined;
+  getAll(): AgentTool[];
+  toApiFormat(): Tool[];
+}
+
+/**
+ * 会话配置
+ */
+export interface SessionConfig {
+  sessionId: string;
+  model: string;
+  systemPrompt?: string;
+  maxTokens?: number;
+  temperature?: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * 会话消息
+ */
+export interface SessionMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  timestamp: Date;
+  toolCalls?: ToolCallInfo[];
+  toolCallId?: string;
+}
+
+/**
+ * 工具调用信息
+ */
+export interface ToolCallInfo {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  result?: string;
+}
+
+/**
+ * 会话接口
+ */
+export interface Session {
+  id: string;
+  config: SessionConfig;
+  addMessage(message: SessionMessage): void;
+  getMessages(): SessionMessage[];
+  clearMessages(): void;
+  updateConfig(config: Partial<SessionConfig>): void;
+}
+
+/**
+ * 任务项状态
+ */
+export type TaskItemStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
+
+/**
+ * 任务项优先级
+ */
+export type TaskItemPriority = 'high' | 'medium' | 'low';
+
+/**
+ * 任务项
+ * 用于 Agent 规划和任务追踪
+ */
+export interface TaskItem {
+  /** 任务唯一 ID */
+  id: string;
+  /** 任务内容描述 */
+  content: string;
+  /** 任务状态 */
+  status: TaskItemStatus;
+  /** 优先级 */
+  priority: TaskItemPriority;
+  /** 创建时间 */
+  createdAt: Date;
+  /** 完成时间 */
+  completedAt?: Date;
+}
+
+/**
+ * Agent 配置
+ */
+export interface AgentConfig {
+  apiUrl: string;
+  defaultModel: string;
+  systemPrompt: string;
+  maxTokens: number;
+  temperature: number;
+  maxToolRounds: number;
+  memoryDir?: string;
+  memoryEnabled?: boolean;
+  workspaceDir?: string;
+  toolTimeout?: number;
+  toolMaxRetries?: number;
+  planningEnabled?: boolean;
+  contextWindowSize?: number;
+  compactionEnabled?: boolean;
+}
+
+/**
+ * Agent 事件类型
+ */
+export type AgentEventType = 
+  | 'message'
+  | 'thinking'
+  | 'stream_delta'
+  | 'stream_end'
+  | 'tool_call'
+  | 'tool_result'
+  | 'tool_output'
+  | 'error'
+  | 'done'
+  | 'plan_update';
+
+export interface StreamDeltaEventData {
+  text: string;
+}
+
+export interface StreamEndEventData {
+  hasToolCalls: boolean;
+  fullContent: string;
+  finishReason?: string | null;
+}
+
+/**
+ * Agent 事件
+ */
+export interface AgentEvent {
+  type: AgentEventType;
+  data: unknown;
+  timestamp?: Date;
+}
+
+/**
+ * Agent 事件处理器
+ */
+export interface AgentEventHandler {
+  (event: AgentEvent): void;
+}

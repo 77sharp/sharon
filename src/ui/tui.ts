@@ -1,0 +1,465 @@
+/**
+ * Sharon 终端用户界面 - 直接输出模式
+ *
+ * 所有内容直接写入 stderr，终端自然滚动，无分页/隐藏。
+ * 类似 Claude Code / Warp 的流式交互体验。
+ *
+ * @module ui/tui
+ */
+
+import { Agent } from '../core/agent.js';
+import type { AgentEvent } from '../types/index.js';
+import { StreamAssembler } from './stream-assembler.js';
+import { wrapText, visibleWidth, stripAnsi } from './ansi.js';
+import { renderSimpleMarkdown } from './markdown.js';
+import { extractUrls, addOsc8Hyperlinks } from './osc8-hyperlinks.js';
+import { theme } from './theme.js';
+import type { Interface as ReadlineInterface } from 'node:readline';
+
+/** 获取终端宽度（安全默认 80） */
+function getTermWidth(): number {
+  try {
+    return process.stdout.columns || process.stderr.columns || 80;
+  } catch {
+    return 80;
+  }
+}
+
+export class SharonTUI {
+  private agent: Agent;
+  private streamAssembler: StreamAssembler;
+  private streamRunCounter = 0;
+
+  // 状态
+  private running = true;
+  private processing = false;
+  private mode: 'idle' | 'thinking' | 'streaming' | 'tool_running' = 'idle';
+
+  // 流式状态
+  private streamingText = '';
+  private streamingActive = false;
+
+  // 输入缓冲
+  private inputBuffer = '';
+
+  // 非 TTY 模式下的 readline
+  private rl: ReadlineInterface | null = null;
+
+  // 转义序列缓冲区
+  private escBuffer = '';
+
+  constructor(agent: Agent) {
+    this.agent = agent;
+    this.streamAssembler = new StreamAssembler();
+
+    this.setupEventListeners();
+    this.setupInputHandling();
+    this.printWelcome();
+  }
+
+  // ========== 直接输出方法 ==========
+
+  /** 写入一行到 stderr */
+  private writeln(text: string = ''): void {
+    process.stderr.write(text + '\n');
+  }
+
+  /** 打印欢迎信息 */
+  private printWelcome(): void {
+    const width = getTermWidth();
+    const border = theme.border('═'.repeat(Math.min(width, 40)));
+    this.writeln(theme.header(`╔${border}╗`));
+    this.writeln(theme.header('║       Sharon - AI Assistant           ║'));
+    this.writeln(theme.header(`╚${border}╝`));
+    this.writeln();
+  }
+
+  /** 打印分隔线 */
+  private printDivider(title: string, color: (t: string) => string): void {
+    const width = getTermWidth();
+    const titleText = ` ${title} `;
+    const rightLen = Math.max(2, width - 2 - visibleWidth(stripAnsi(titleText)));
+    this.writeln(`${theme.border('─'.repeat(2))}${color(titleText)}${theme.border('─'.repeat(rightLen))}`);
+  }
+
+  /** 打印用户消息 */
+  private printUserMessage(text: string): void {
+    this.writeln();
+    this.printDivider('You', theme.fg);
+    const width = getTermWidth();
+    const contentWidth = Math.max(20, width - 2);
+    for (const line of wrapText(text, contentWidth)) {
+      this.writeln(` ${line}`);
+    }
+  }
+
+  /** 打印助手消息（思考/回复内容） */
+  private printAssistantMessage(text: string): void {
+    if (!text) return;
+    this.writeln();
+    this.printDivider('Sharon', theme.accent);
+    const width = getTermWidth();
+    const contentWidth = Math.max(20, width - 2);
+    const rendered = renderSimpleMarkdown(text);
+    const urls = extractUrls(text);
+    const lines = wrapText(rendered, contentWidth);
+    const linked = addOsc8Hyperlinks(lines, urls);
+    for (const line of linked) {
+      this.writeln(` ${line}`);
+    }
+  }
+
+  /** 打印工具调用记录 */
+  private printToolEntry(name: string, status: string, result?: string): void {
+    const icon = status === 'error' ? '❌' : status === 'success' ? '✅' : '⏳';
+    const color = status === 'error' ? theme.error : status === 'success' ? theme.success : theme.dim;
+    const label = status === 'running' ? 'running' : status === 'success' ? 'done' : 'failed';
+    this.writeln();
+    this.writeln(` ${icon} ${theme.toolTitle(name)} ${theme.dim('•')} ${color(label)}`);
+    if (result && status !== 'running') {
+      const width = getTermWidth();
+      const preview = result.split('\n')[0].substring(0, width - 8);
+      const suffix = result.length > preview.length ? '...' : '';
+      this.writeln(`   ${theme.dim(preview + suffix)}`);
+    }
+  }
+
+  /** 打印系统消息 */
+  private printSystemMessage(text: string): void {
+    this.writeln();
+    this.writeln(` ${theme.dim('•')} ${theme.system(text)}`);
+  }
+
+  /** 更新输入提示行（TTY 模式下重绘当前行） */
+  private redrawInput(): void {
+    if (!process.stdin.isTTY) return;
+    const prompt = `${theme.fg('You: ')}${this.inputBuffer}${theme.dim('▊')}`;
+    // 使用 \r 回到行首，清空后重绘
+    process.stderr.write(`\r${' '.repeat(getTermWidth())}\r${prompt}`);
+  }
+
+  /** 清除当前输入行（用于在输出前清理） */
+  private clearInputLine(): void {
+    if (!process.stdin.isTTY) return;
+    process.stderr.write(`\r${' '.repeat(getTermWidth())}\r`);
+  }
+
+  /** 打印状态指示 */
+  private printStatus(): void {
+    const text = this.getStatusText();
+    if (text) {
+      this.writeln();
+      this.writeln(text);
+    }
+  }
+
+  /** 打印完成提示 */
+  private printDone(): void {
+    this.writeln();
+    this.writeln(`${theme.success('✨ Done')}${theme.dim(' — Ready for next input')}`);
+  }
+
+  private getStatusText(): string {
+    switch (this.mode) {
+      case 'thinking': return theme.accent('🤔  Thinking...');
+      case 'streaming': return theme.accent('✨  Writing...');
+      case 'tool_running': return theme.accent('🔧  Running tool...');
+      default: return '';
+    }
+  }
+
+  // ========== 事件处理 ==========
+
+  private setupEventListeners(): void {
+    this.agent.onEvent((event: AgentEvent) => {
+      this.handleAgentEvent(event);
+    });
+  }
+
+  private handleAgentEvent(event: AgentEvent): void {
+    switch (event.type) {
+      case 'thinking':
+        this.mode = 'thinking';
+        this.streamRunCounter++;
+        this.streamingActive = true;
+        this.streamingText = '';
+        this.clearInputLine();
+        this.printStatus();
+        break;
+
+      case 'stream_delta': {
+        const data = event.data as { text: string };
+        const displayText = this.streamAssembler.ingestDelta(
+          `run-${this.streamRunCounter}`,
+          data.text
+        );
+        if (displayText !== null) {
+          this.mode = 'streaming';
+          this.streamingText = displayText;
+          // 流式输出：实时更新当前行（简单实现：不频繁刷新，等 stream_end 再完整输出）
+        }
+        break;
+      }
+
+      case 'stream_end': {
+        const data = event.data as { hasToolCalls: boolean; fullContent: string; finishReason?: string | null };
+        const finalText = this.streamAssembler.finalize(
+          `run-${this.streamRunCounter}`,
+          data.hasToolCalls,
+          data.fullContent,
+          data.finishReason
+        );
+
+        // 始终显示内容（包括工具调用前的推理过程）
+        if (finalText !== null && finalText.length > 0) {
+          this.printAssistantMessage(finalText);
+        }
+
+        this.streamingActive = false;
+        this.streamingText = '';
+
+        // 只有在没有更多工具调用时才标记为完成
+        if (!data.hasToolCalls) {
+          this.mode = 'idle';
+          this.processing = false;
+          // 不在这里打印 Done，等 done 事件统一输出，避免重复
+        }
+        // 有工具调用时保持 processing=true，不显示输入提示
+        break;
+      }
+
+      case 'tool_call': {
+        const toolData = event.data as { id?: string; name: string; arguments: string } | Array<{ id?: string; name: string; arguments: string }>;
+        const calls = Array.isArray(toolData) ? toolData : [toolData];
+        for (const call of calls) {
+          this.printToolEntry(call.name, 'running');
+        }
+        this.mode = 'tool_running';
+        break;
+      }
+
+      case 'tool_result': {
+        const resultData = event.data as { id?: string; name: string; success: boolean; result: string };
+        this.printToolEntry(resultData.name, resultData.success ? 'success' : 'error', resultData.result);
+        break;
+      }
+
+      case 'error': {
+        const errorMsg = typeof event.data === 'string' ? event.data : String(event.data);
+        this.printSystemMessage(`❌ Error: ${errorMsg}`);
+        this.processing = false;
+        this.mode = 'idle';
+        this.redrawInput();
+        break;
+      }
+
+      case 'done':
+        this.processing = false;
+        this.mode = 'idle';
+        this.printDone();
+        this.redrawInput();
+        break;
+    }
+    // 不再每次事件后都 redrawInput，只在真正完成时调用
+  }
+
+  // ========== 输入处理 ==========
+
+  private setupInputHandling(): void {
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+
+      process.stdin.on('data', (data: Buffer) => {
+        const str = data.toString();
+        this.escBuffer += str;
+
+        while (this.escBuffer.length > 0) {
+          if (this.escBuffer[0] === '\x1b') {
+            // 转义序列
+            if (this.escBuffer.length >= 3 && this.escBuffer[1] === '[') {
+              this.escBuffer = this.escBuffer.substring(3); // 忽略方向键等
+            } else if (this.escBuffer.length > 1) {
+              this.escBuffer = this.escBuffer.substring(1);
+            } else {
+              // ESC 键：清空输入
+              this.inputBuffer = '';
+              this.escBuffer = '';
+              this.redrawInput();
+            }
+          } else {
+            const char = this.escBuffer[0];
+            this.escBuffer = this.escBuffer.substring(1);
+
+            switch (char) {
+              case '\r':
+              case '\n':
+                if (this.inputBuffer.trim()) {
+                  this.clearInputLine();
+                  this.handleSubmit(this.inputBuffer.trim());
+                  this.inputBuffer = '';
+                }
+                break;
+
+              case '\x7f': // Backspace
+                this.inputBuffer = this.inputBuffer.slice(0, -1);
+                this.redrawInput();
+                break;
+
+              case '\x03': // Ctrl+C
+                if (this.agent.isAgentRunning()) {
+                  this.agent.abort();
+                } else {
+                  this.stop();
+                }
+                break;
+
+              default:
+                if (char.charCodeAt(0) >= 32) {
+                  this.inputBuffer += char;
+                  this.redrawInput();
+                }
+                break;
+            }
+          }
+        }
+      });
+    } else {
+      // 非 TTY 模式：使用 readline
+      import('node:readline').then(({ createInterface }) => {
+        this.rl = createInterface({
+          input: process.stdin,
+          output: process.stderr,
+          terminal: false,
+        });
+
+        const prompt = () => {
+          if (!this.running) {
+            try { this.rl?.close(); } catch { /* ignore */ }
+            this.rl = null;
+            return;
+          }
+          if (!this.rl || (this.rl as any).closed) {
+            this.rl = null;
+            return;
+          }
+
+          this.rl.question('You: ', async (answer) => {
+            const input = answer.trim();
+            if (input && this.running) {
+              await this.handleSubmit(input);
+            }
+            await new Promise(resolve => setTimeout(resolve, 10));
+            if (this.running && this.rl && !(this.rl as any).closed) {
+              prompt();
+            } else {
+              try { this.rl?.close(); } catch { /* ignore */ }
+              this.rl = null;
+            }
+          });
+        };
+        prompt();
+      });
+    }
+  }
+
+  // ========== 命令处理 ==========
+
+  async handleSubmit(input: string): Promise<void> {
+    if (input.startsWith('/')) {
+      const result = await this.handleSlashCommand(input);
+      if (result) {
+        this.printSystemMessage(result);
+        if (process.stdin.isTTY) this.redrawInput();
+      }
+      return;
+    }
+
+    if (this.processing || this.agent.isAgentRunning()) {
+      this.printSystemMessage('⏳ Please wait...');
+      if (process.stdin.isTTY) this.redrawInput();
+      return;
+    }
+
+    this.printUserMessage(input);
+
+    this.processing = true;
+    this.streamAssembler.clear(`run-${this.streamRunCounter}`);
+
+    try {
+      for await (const _ of this.agent.sendMessageStream(input)) {
+        // 流式输出由事件处理器处理
+      }
+    } catch (error) {
+      this.printSystemMessage(`❌ Error: ${error instanceof Error ? error.message : String(error)}`);
+      this.processing = false;
+      this.mode = 'idle';
+      if (process.stdin.isTTY) this.redrawInput();
+    }
+  }
+
+  private async handleSlashCommand(input: string): Promise<string | null> {
+    const [command] = input.slice(1).split(/\s+/);
+
+    switch (command.toLowerCase()) {
+      case 'help':
+      case '?':
+        return `Available Commands:
+  /help, /clear, /reset, /tools, /model, /memory, /tasks, /compact, /quit
+
+Keyboard Shortcuts:
+  Ctrl+C   - Abort current task / Quit
+  Escape   - Clear input line`;
+
+      case 'clear':
+        this.agent.clearSession();
+        return '✅ Conversation cleared.';
+
+      case 'reset':
+        this.agent.resetSession();
+        return '✅ Session reset.';
+
+      case 'tools': {
+        const tools = this.agent.getTools().getAll();
+        if (tools.length === 0) return 'No tools available.';
+        return `Available Tools:\n${tools.map(t => `  🔧 ${t.name}: ${t.description}`).join('\n')}`;
+      }
+
+      case 'model':
+        return `Current model: ${this.agent.getConfig().defaultModel}`;
+
+      case 'quit':
+      case 'exit':
+      case 'q':
+        this.stop();
+        return null;
+
+      default:
+        return `Unknown command: /${command}. Type /help for available commands.`;
+    }
+  }
+
+  // ========== 生命周期 ==========
+
+  start(): void {
+    // 直接输出模式下无需初始化渲染器
+  }
+
+  stop(): void {
+    this.running = false;
+
+    if (this.rl) {
+      try { this.rl.close(); } catch { /* ignore */ }
+      this.rl = null;
+    }
+
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(false);
+      this.writeln(); // 换行
+      setTimeout(() => process.exit(0), 50);
+    }
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+}
