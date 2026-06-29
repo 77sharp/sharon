@@ -40,7 +40,6 @@
  * @module core/memory-manager
  */
 
-import { homedir } from 'node:os';
 import { cwd } from 'node:process';
 import { join } from 'node:path';
 import { mkdir, readdir, readFile, writeFile, stat, appendFile } from 'node:fs/promises';

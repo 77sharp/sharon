@@ -1,5 +1,5 @@
-import React, { memo, useRef, useCallback, useEffect } from 'react';
-import { Box, Text } from 'ink';
+import React, { memo } from 'react';
+import { Box } from 'ink';
 import { AssistantMessage } from './AssistantMessage.js';
 
 interface StreamingContainerProps {

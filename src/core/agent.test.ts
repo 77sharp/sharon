@@ -27,15 +27,15 @@ import type { AgentEvent } from '../types/agent.js';
 describe('Agent', () => {
   let agent: Agent;
 
-  /** 每个测试前创建 Agent 实例并 mock fetch */
-  beforeEach(() => {
+  /** 每个测试前创建 Agent 实例、mock fetch 并初始化所有模块 */
+  beforeEach(async () => {
     agent = new Agent({
       apiUrl: 'http://localhost:7333',
       defaultModel: 'test-model',
       maxToolRounds: 5
     });
 
-    /** Mock fetch 返回固定的聊天补全响应 */
+    /** Mock fetch 返回固定的聊天补全响应和服务器状态 */
     vi.spyOn(global, 'fetch').mockImplementation(async (url) => {
       if (url?.toString().includes('/v1/chat/completions')) {
         return {
@@ -57,8 +57,17 @@ describe('Agent', () => {
             })
         } as Response;
       }
+      if (url?.toString().includes('/api/status')) {
+        return {
+          ok: true,
+          json: () => Promise.resolve({ running: true, model: 'test-model' })
+        } as Response;
+      }
       return { ok: true, json: () => Promise.resolve({}) } as Response;
     });
+
+    /** 初始化所有模块 */
+    await agent.initialize();
   });
 
   /** 每个测试后恢复所有 mock */
@@ -248,6 +257,115 @@ describe('Agent', () => {
       await agent.sendMessage('Hello');
       const history = agent.getHistory();
       expect(history.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  /**
+   * 流式消息测试套件
+   */
+  describe('sendMessageStream', () => {
+    /** 验证流式响应会 emit stream_delta 和 stream_end 事件 */
+    it('should emit stream events for content', async () => {
+      const events: AgentEvent[] = [];
+      agent.onEvent((event) => events.push(event));
+
+      vi.spyOn(global, 'fetch').mockImplementation(async (url) => {
+        if (url?.toString().includes('/v1/chat/completions')) {
+          const encoder = new TextEncoder();
+          const sseLines = [
+            'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}',
+            'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":null}]}',
+            'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+            'data: [DONE]',
+            ''
+          ].join('\n');
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(sseLines));
+              controller.close();
+            }
+          });
+          return { ok: true, body: stream } as Response;
+        }
+        return { ok: true, json: () => Promise.resolve({}) } as Response;
+      });
+
+      const generator = agent.sendMessageStream('Hi');
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of generator) {
+        // 流式事件由事件处理器收集
+      }
+
+      const deltas = events.filter((e) => e.type === 'stream_delta');
+      expect(deltas.length).toBeGreaterThan(0);
+
+      const endEvent = events.find((e) => e.type === 'stream_end');
+      expect(endEvent).toBeDefined();
+      expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
+    });
+
+    /** 验证流式工具调用会被执行并发事件 */
+    it('should execute tool calls in streaming mode', async () => {
+      const events: AgentEvent[] = [];
+      agent.onEvent((event) => events.push(event));
+
+      // 注册一个简单的测试工具
+      agent.getTools().register({
+        name: 'test_tool',
+        description: 'A test tool',
+        parameters: {
+          value: { type: 'string', description: 'input value' }
+        },
+        async execute(args: Record<string, unknown>) {
+          return { success: true, data: `got ${args.value}` };
+        }
+      });
+
+      let callCount = 0;
+      vi.spyOn(global, 'fetch').mockImplementation(async (url) => {
+        if (url?.toString().includes('/v1/chat/completions')) {
+          callCount++;
+          const encoder = new TextEncoder();
+          const sseLines = callCount === 1
+            ? [
+                'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}',
+                'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"test_tool","arguments":"{\\"value\\":\\"hello\\"}"}}]},"finish_reason":null}]}',
+                'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]},"finish_reason":"tool_calls"}]}',
+                'data: [DONE]',
+                ''
+              ]
+            : [
+                'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Done"},"finish_reason":null}]}',
+                'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+                'data: [DONE]',
+                ''
+              ];
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(sseLines.join('\n')));
+              controller.close();
+            }
+          });
+          return { ok: true, body: stream } as Response;
+        }
+        return { ok: true, json: () => Promise.resolve({}) } as Response;
+      });
+
+      const generator = agent.sendMessageStream('Use tool');
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of generator) {
+        // 流式事件由事件处理器收集
+      }
+
+      const toolCallEvents = events.filter((e) => e.type === 'tool_call');
+      expect(toolCallEvents.length).toBeGreaterThan(0);
+
+      const toolResultEvents = events.filter((e) => e.type === 'tool_result');
+      expect(toolResultEvents.length).toBeGreaterThan(0);
+
+      const endEvent = events.find((e) => e.type === 'stream_end');
+      expect(endEvent).toBeDefined();
+      expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
     });
   });
 });

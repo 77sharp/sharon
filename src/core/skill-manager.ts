@@ -241,7 +241,7 @@ export class SkillManager {
 
     lines.push('');
     lines.push('To use a skill, include the command in your response:');
-    lines.push('``');
+    lines.push('```');
     lines.push('/skill-name [arguments]');
     lines.push('```');
 

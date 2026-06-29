@@ -465,7 +465,6 @@ export const builtInTools = {
      */
     async execute(args: Record<string, unknown>, context?: ToolExecutionContext): Promise<ToolResult> {
       try {
-        const { exec } = await import('node:child_process');
         const code = String(args.code ?? '');
         const timeout = args.timeout ? Number(args.timeout) : 30000;
 
@@ -474,15 +473,39 @@ export const builtInTools = {
         }
 
         return new Promise<ToolResult>((resolve) => {
-          const childProcess = exec(`python3 -c "${code.replace(/"/g, '\\"')}"`, {
-            timeout,
-            maxBuffer: 1024 * 1024
-          }, (error: Error | null, stdout: string, stderr: string) => {
-            if (error) {
+          const childProcess = spawn('python3', ['-c', code], {
+            timeout
+          });
+
+          let stdout = '';
+          let stderr = '';
+
+          childProcess.stdout?.on('data', (data: Buffer | string) => {
+            const text = data.toString();
+            stdout += text;
+            context?.onStdout?.(text);
+          });
+
+          childProcess.stderr?.on('data', (data: Buffer | string) => {
+            const text = data.toString();
+            stderr += text;
+            context?.onStderr?.(text);
+          });
+
+          childProcess.on('error', (error: Error) => {
+            resolve({
+              success: false,
+              data: null,
+              error: error.message
+            });
+          });
+
+          childProcess.on('close', (code: number | null) => {
+            if (code !== 0) {
               resolve({
                 success: false,
                 data: null,
-                error: stderr.trim() || error.message
+                error: stderr.trim() || `Python process exited with code ${code}`
               });
             } else {
               resolve({
@@ -491,18 +514,6 @@ export const builtInTools = {
               });
             }
           });
-
-          if (childProcess.stdout) {
-            childProcess.stdout.on('data', (data: Buffer | string) => {
-              context?.onStdout?.(data.toString());
-            });
-          }
-
-          if (childProcess.stderr) {
-            childProcess.stderr.on('data', (data: Buffer | string) => {
-              context?.onStderr?.(data.toString());
-            });
-          }
         });
       } catch (error) {
         return {

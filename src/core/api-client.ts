@@ -188,7 +188,8 @@ export class ApiClient {
    * ```
    */
   async *chatStream(
-    request: ChatCompletionRequest
+    request: ChatCompletionRequest,
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string | { type: string; data: unknown }, void, unknown> {
     const apiRequest = toApiFormat({
       ...request,
@@ -198,12 +199,21 @@ export class ApiClient {
     const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(apiRequest)
+      body: JSON.stringify(apiRequest),
+      signal: abortSignal
     });
 
     if (!response.ok) {
-      const error = await response.json() as { error?: { message?: string } };
-      throw new Error(error.error?.message || `API error: ${response.status}`);
+      let message = `API error: ${response.status}`;
+      try {
+        const error = await response.json() as { error?: { message?: string } };
+        if (error.error?.message) {
+          message = error.error.message;
+        }
+      } catch {
+        // 响应体不是 JSON，使用默认错误信息
+      }
+      throw new Error(message);
     }
 
     // 获取响应体的可读流
@@ -212,79 +222,82 @@ export class ApiClient {
       throw new Error('No response body');
     }
 
+    // 如果请求已被取消，立即释放 reader
+    if (abortSignal?.aborted) {
+      reader.releaseLock();
+      throw new Error('Request was aborted');
+    }
+
     // 使用 TextDecoder 解码二进制数据
     const decoder = new TextDecoder();
-    
+
     // 缓冲区用于处理跨块的数据片段
     let buffer = '';
-    let currentToolCallIndex = -1;
+    const activeToolCallIndices = new Set<number>();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      buffer += decoder.decode(value, { stream: true });
-      
-      const lines = buffer.split('\n');
-      
-      buffer = lines.pop() || '';
+        buffer += decoder.decode(value, { stream: true });
 
-      for (const line of lines) {
-        const trimmed = line.trim();
-        
-        if (!trimmed || !trimmed.startsWith('data: ') || trimmed === '[DONE]') continue;
+        const lines = buffer.split('\n');
 
-        try {
-          const rawData = JSON.parse(trimmed.slice(6));
-          const data = fromApiFormat(rawData) as ChatCompletionChunk;
-          const choice = data.choices[0];
-          if (!choice) continue;
+        buffer = lines.pop() || '';
 
-          const content = choice.delta?.content;
-          if (content) {
-            yield content;
-          }
+        for (const line of lines) {
+          const trimmed = line.trim();
 
-          const toolCalls = choice.delta?.toolCalls;
-          if (toolCalls) {
-            for (const tc of toolCalls) {
-              if (tc.index !== undefined && tc.index !== currentToolCallIndex) {
-                if (currentToolCallIndex >= 0) {
-                  yield { type: 'tool_call_end', data: null };
-                }
-                currentToolCallIndex = tc.index;
-              }
+          if (!trimmed || !trimmed.startsWith('data: ') || trimmed === '[DONE]') continue;
 
-              if (tc.id && tc.function?.name) {
-                yield {
-                  type: 'tool_call_start',
-                  data: { id: tc.id, name: tc.function.name }
-                };
-                if (tc.function.arguments) {
+          try {
+            const rawData = JSON.parse(trimmed.slice(6));
+            const data = fromApiFormat(rawData) as ChatCompletionChunk;
+            const choice = data.choices[0];
+            if (!choice) continue;
+
+            const content = choice.delta?.content;
+            if (content) {
+              yield content;
+            }
+
+            const toolCalls = choice.delta?.toolCalls;
+            if (toolCalls) {
+              for (const tc of toolCalls) {
+                const index = tc.index ?? 0;
+
+                if (tc.id && tc.function?.name) {
+                  activeToolCallIndices.add(index);
                   yield {
-                    type: 'tool_call_delta',
-                    data: { arguments: tc.function.arguments }
+                    type: 'tool_call_start',
+                    data: { id: tc.id, name: tc.function.name, index }
                   };
                 }
-              } else if (tc.function?.arguments) {
-                yield {
-                  type: 'tool_call_delta',
-                  data: { arguments: tc.function.arguments }
-                };
+
+                if (tc.function?.arguments) {
+                  yield {
+                    type: 'tool_call_delta',
+                    data: { arguments: tc.function.arguments, index }
+                  };
+                }
               }
             }
-          }
 
-          if (choice.finishReason) {
-            if (currentToolCallIndex >= 0) {
-              yield { type: 'tool_call_end', data: null };
-              currentToolCallIndex = -1;
+            if (choice.finishReason) {
+              for (const index of activeToolCallIndices) {
+                yield { type: 'tool_call_end', data: { index } };
+              }
+              activeToolCallIndices.clear();
+              yield { type: 'stream_finish', data: { finishReason: choice.finishReason } };
             }
-            yield { type: 'stream_finish', data: { finishReason: choice.finishReason } };
+          } catch {
+            // 忽略无法解析的 SSE 行，保持流式不中断
           }
-        } catch {
         }
       }
+    } finally {
+      reader.releaseLock();
     }
   }
 

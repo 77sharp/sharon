@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, memo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Box, Text, useInput, useApp, useStdin } from 'ink';
 import { ChatLog, ChatEntry } from './ChatLog.js';
 import { StatusBar, SpinnerMode } from './StatusBar.js';

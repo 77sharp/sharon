@@ -5,7 +5,7 @@
  * 使用方式：
  * ```typescript
  * // 导入整个库
- * import { Agent, TUI, ApiClient } from 'sharon';
+ * import { Agent, ModuleRegistry, WorkflowEngine } from 'sharon';
  * 
  * // 或按需导入
  * import { Agent } from 'sharon';
@@ -14,6 +14,8 @@
  * 
  * 导出的模块分类：
  * - 核心类：Agent, ApiClient, ToolManager, SessionManager, SessionStore, TUI
+ * - 模块系统：ModuleRegistry, IModule, 各模块适配器 (ApiModule, ToolModule 等)
+ * - 工作流：WorkflowEngine, Workflow, WorkflowStep, WorkflowContext
  * - 工具集合：builtInTools（内置工具定义）
  * - 类型定义：所有 API 和 Agent 相关的类型接口
  */
@@ -49,6 +51,43 @@ export { Agent } from './core/agent.js';
 
 /** 终端用户界面 - 命令行交互界面 */
 export { SharonTUI } from './ui/tui.js';
+
+// ====== 模块系统导出 ======
+
+/** 模块注册中心 - 管理所有功能模块的生命周期 */
+export { ModuleRegistry } from './core/module-registry.js';
+
+/** 模块接口 - 所有功能模块必须实现此接口 */
+export type { IModule, ModuleContext } from './core/module-registry.js';
+
+/** 模块适配器 - 封装现有子系统为模块 */
+export {
+  ApiModule,
+  ToolModule,
+  SessionModule,
+  MemoryModule,
+  PlanningModule,
+  CompactionModule,
+  SkillModule,
+  PromptModule
+} from './core/module-registry.js';
+
+// ====== 工作流导出 ======
+
+/** 工作流引擎 - 管理工作流的加载和执行 */
+export { WorkflowEngine } from '../workflow/index.js';
+
+/** 工作流类型定义 */
+export type {
+  Workflow,
+  WorkflowStep,
+  WorkflowContext,
+  StepResult,
+  WorkflowEngineConfig
+} from '../workflow/types.js';
+
+/** 默认对话循环工作流 */
+export { chatLoopWorkflow } from '../workflow/workflows/chat-loop.js';
 
 // ====== 工具导出 ======
 

@@ -1,0 +1,118 @@
+/**
+ * 工作流引擎类型定义模块
+ * 定义工作流执行所需的核心类型和接口
+ * 支持步骤化执行、条件判断、循环控制等流程控制能力
+ */
+
+import type { Message } from '../src/types/api.js';
+import type { SessionMessage } from '../src/types/agent.js';
+
+/**
+ * 步骤执行结果联合类型
+ * 控制工作流引擎的执行流程走向
+ */
+export type StepResult =
+  | { action: 'continue'; data?: Record<string, unknown> }
+  | { action: 'break'; data?: Record<string, unknown> }
+  | { action: 'loop'; targetStep?: string; data?: Record<string, unknown> }
+  | { action: 'skip'; reason?: string };
+
+/**
+ * 工作流上下文
+ * 在各步骤间共享的状态和数据容器
+ */
+export interface WorkflowContext {
+  /** 用户输入的原始消息 */
+  userInput: string;
+  
+  /** 当前 API 消息列表（用于 LLM 调用） */
+  messages: Message[];
+  
+  /** 会话消息列表（用于持久化和展示） */
+  sessionMessages: SessionMessage[];
+  
+  /** 最终响应文本，由工作流生成 */
+  finalResponse: string | null;
+  
+  /** 当前轮次计数（用于工具调用循环） */
+  roundCount: number;
+  
+  /** 最大轮次限制（防止无限循环） */
+  maxRounds: number;
+  
+  /** 当前轮次是否有工具调用 */
+  hasToolCalls: boolean;
+  
+  /** 是否使用流式模式输出 */
+  isStreaming: boolean;
+  
+  /** 中断信号，用于取消正在执行的步骤 */
+  abortSignal: AbortSignal | undefined;
+  
+  /**
+   * 获取模块实例的方法
+   * 工作流步骤通过此方法访问已注册的功能模块
+   * @param name - 模块名称（如 'api', 'tools', 'session', 'memory' 等）
+   */
+  getModule: <T>(name: string) => T | undefined;
+  
+  /** 自定义元数据，供步骤间传递额外数据 */
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * 单个工作流步骤
+ * 定义工作流中的最小执行单元
+ */
+export interface WorkflowStep {
+  /** 步骤名称，用于标识和日志记录 */
+  name: string;
+  
+  /**
+   * 步骤执行函数
+   * @param ctx - 当前工作流上下文
+   * @returns 执行结果，决定后续流程走向
+   */
+  execute: (ctx: WorkflowContext) => Promise<StepResult>;
+  
+  /**
+   * 条件判断函数（可选）
+   * 返回 false 时跳过此步骤的执行
+   * @param ctx - 当前工作流上下文
+   * @returns 是否应该执行此步骤
+   */
+  condition?: (ctx: WorkflowContext) => boolean | Promise<boolean>;
+  
+  /** 步骤描述，用于文档和调试 */
+  description?: string;
+}
+
+/**
+ * 工作流定义
+ * 由有序步骤组成的完整执行流程
+ */
+export interface Workflow {
+  /** 工作流名称 */
+  name: string;
+  
+  /** 有序的步骤列表，按顺序执行 */
+  steps: WorkflowStep[];
+  
+  /** 工作流描述 */
+  description?: string;
+  
+  /** 元数据，存储额外的配置信息 */
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * 工作流引擎配置
+ * 控制引擎的全局行为和限制
+ */
+export interface WorkflowEngineConfig {
+  /** 最大执行步数限制（防止死循环），默认 1000 */
+  maxSteps?: number;
+  
+  /** 是否启用调试日志输出，默认 false */
+  debug?: boolean;
+}

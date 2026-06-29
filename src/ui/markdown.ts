@@ -1,5 +1,3 @@
-import { stripAnsi, visibleWidth } from "./ansi.js";
-
 export type MarkdownStyle = "bold" | "italic" | "code" | "link" | "strikethrough";
 
 export interface MarkdownStyleSpan {
@@ -42,9 +40,7 @@ const STYLE_RANK = new Map<MarkdownStyle, number>(
 function parseMarkdown(text: string): MarkdownIR {
   const styles: MarkdownStyleSpan[] = [];
   const links: MarkdownLinkSpan[] = [];
-  
-  let processedText = text;
-  
+
   const codeBlockRegex = /```[\s\S]*?```/g;
   let match;
   while ((match = codeBlockRegex.exec(text)) !== null) {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 
 interface InputAreaProps {
@@ -7,7 +7,7 @@ interface InputAreaProps {
   placeholder?: string;
 }
 
-export const InputArea: React.FC<InputAreaProps> = ({ onSubmit, isActive, placeholder = 'Type a message...' }) => {
+export const InputArea: React.FC<InputAreaProps> = ({ onSubmit, isActive, placeholder: _placeholder = 'Type a message...' }) => {
   const [input, setInput] = useState('');
 
   useInput((char, key) => {

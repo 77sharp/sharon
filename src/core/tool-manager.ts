@@ -297,13 +297,17 @@ export class ToolManager implements ToolRegistry {
     return new Promise<T>((resolve, reject) => {
       // 设置超时定时器
       const timeoutId = setTimeout(() => {
-        reject(new Error(`Tool execution timed out after ${timeoutMs}ms`));
+        const timeoutError = new Error(`Tool execution timed out after ${timeoutMs}ms`);
+        timeoutError.name = 'TimeoutError';
+        reject(timeoutError);
       }, timeoutMs);
 
       // 监听取消信号
       const abortHandler = () => {
         clearTimeout(timeoutId);
-        reject(new Error('Tool execution was aborted'));
+        const abortError = new Error('Tool execution was aborted');
+        abortError.name = 'AbortError';
+        reject(abortError);
       };
 
       abortSignal?.addEventListener('abort', abortHandler, { once: true });

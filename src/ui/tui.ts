@@ -38,6 +38,7 @@ export class SharonTUI {
   // 流式状态
   private streamingText = '';
   private streamingActive = false;
+  private streamingStarted = false;
 
   // 输入缓冲
   private inputBuffer = '';
@@ -62,6 +63,10 @@ export class SharonTUI {
   /** 写入一行到 stderr */
   private writeln(text: string = ''): void {
     process.stderr.write(text + '\n');
+  }
+
+  private write(text: string): void {
+    process.stderr.write(text);
   }
 
   /** 打印欢迎信息 */
@@ -182,6 +187,7 @@ export class SharonTUI {
         this.mode = 'thinking';
         this.streamRunCounter++;
         this.streamingActive = true;
+        this.streamingStarted = false;
         this.streamingText = '';
         this.clearInputLine();
         this.printStatus();
@@ -196,7 +202,12 @@ export class SharonTUI {
         if (displayText !== null) {
           this.mode = 'streaming';
           this.streamingText = displayText;
-          // 流式输出：实时更新当前行（简单实现：不频繁刷新，等 stream_end 再完整输出）
+          if (!this.streamingStarted) {
+            this.clearInputLine();
+            this.writeln();
+            this.streamingStarted = true;
+          }
+          this.write(data.text);
         }
         break;
       }
@@ -210,12 +221,16 @@ export class SharonTUI {
           data.finishReason
         );
 
-        // 始终显示内容（包括工具调用前的推理过程）
-        if (finalText !== null && finalText.length > 0) {
+        if (this.streamingStarted) {
+          // 流式输出已实时显示，结束当前行即可
+          this.writeln();
+        } else if (finalText !== null && finalText.length > 0) {
+          // 没有收到流式增量时，直接显示完整结果
           this.printAssistantMessage(finalText);
         }
 
         this.streamingActive = false;
+        this.streamingStarted = false;
         this.streamingText = '';
 
         // 只有在没有更多工具调用时才标记为完成
