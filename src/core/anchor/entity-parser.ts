@@ -44,6 +44,8 @@ export interface ParseUserInputResult {
   systemStance: DataEntity;
   /** 推断出的目标实体（如有） */
   inferredGoal?: DataEntity;
+  /** 上一轮 final_output（理念 1：结果锚点显式注入下次 start） */
+  previousFinalOutput?: DataEntity;
 }
 
 /** 常见文件扩展名 */
@@ -72,12 +74,14 @@ export class EntityParser {
    * @param input - 用户输入文本
    * @param sessionId - 当前会话 ID
    * @param repository - 实体仓库，用于持久化生成的实体
+   * @param previousFinalOutput - 上一轮 final_output（理念 1：结果锚点显式注入下次 start）
    * @returns 用户输入实体、系统立场实体和可选的推断目标实体
    */
   async parseUserInput(
     input: string,
     sessionId: string,
     repository: EntityRepository,
+    previousFinalOutput?: DataEntity,
   ): Promise<ParseUserInputResult> {
     const userInput: DataEntity = {
       id: `user_input_${randomUUID().slice(0, 8)}`,
@@ -85,7 +89,7 @@ export class EntityParser {
       content: input,
       provenance: { anchorId: 'entity-parser', llm: false },
       verified: true,
-      dependencies: [],
+      dependencies: previousFinalOutput ? [previousFinalOutput.id] : [],
       createdAt: Date.now(),
       summary: `User input: ${input.slice(0, 100)}`,
     };
@@ -151,7 +155,7 @@ export class EntityParser {
       }
     }
 
-    return { userInput, systemStance, inferredGoal };
+    return { userInput, systemStance, inferredGoal, previousFinalOutput };
   }
 
   /**

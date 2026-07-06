@@ -501,6 +501,7 @@ Input: ${input}`;
       userMessage,
       sessionId,
       repository,
+      this.lastFinalOutput, // 理念 1：结果锚点显式注入下次 start
     );
 
     const finalOutputEntity: DataEntity = {
