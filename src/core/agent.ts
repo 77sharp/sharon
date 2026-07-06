@@ -8,22 +8,19 @@
  * @module core/agent
  */
 
-import type { AgentConfig, AgentEvent, AgentEventHandler } from '../types/index.js';
+import type { AgentConfig, AgentEventHandler } from '../types/index.js';
 import type { CompactionResult, CompactionConfig, TokenEstimate } from '../types/compaction.js';
 import type { Message } from '../types/api.js';
 import { WorkflowEngine } from './workflow-engine.js';
 import {
-  ApiModule,
   ToolModule,
   SessionModule,
   MemoryModule,
-  PlanningModule,
   CompactionModule,
   SkillModule,
 } from './module-registry.js';
 import type { ToolManager } from './tool-manager.js';
 import type { MemoryManager } from './memory-manager.js';
-import type { TaskManager } from './planning-tools.js';
 import type { SkillManager } from './skill-manager.js';
 import type { CompactionManager } from './compaction.js';
 import type { SessionManager } from './session-manager.js';
@@ -68,10 +65,6 @@ export class Agent {
     return this.engine.getModule<MemoryModule>('memory')!.getManager();
   }
 
-  getTasks(): TaskManager {
-    return this.engine.getModule<PlanningModule>('planning')!.getManager();
-  }
-
   getSkills(): SkillManager {
     return this.engine.getModule<SkillModule>('skill')!.getManager();
   }
@@ -100,10 +93,6 @@ export class Agent {
     return this.engine.isMemoryEnabled();
   }
 
-  isPlanningEnabled(): boolean {
-    return this.engine.isPlanningEnabled();
-  }
-
   isCompactionEnabled(): boolean {
     return this.engine.isCompactionEnabled();
   }
@@ -123,14 +112,6 @@ export class Agent {
 
   disableMemory(): void {
     this.engine.disableMemory();
-  }
-
-  enablePlanning(): void {
-    this.engine.enablePlanning();
-  }
-
-  disablePlanning(): void {
-    this.engine.disablePlanning();
   }
 
   enableCompaction(): void {
@@ -201,10 +182,6 @@ export class Agent {
 
   getHistory(): Message[] {
     return this.engine.getHistory();
-  }
-
-  getTaskSummary(): string {
-    return this.engine.getTaskSummary();
   }
 
   getCompactionStatus(): {

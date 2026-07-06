@@ -37,9 +37,6 @@ export { MemoryManager, getDefaultMemoryDir } from './core/memory-manager.js';
 /** 记忆工具工厂 - 创建记忆系统内置工具 */
 export { createMemoryTools } from './core/memory-tools.js';
 
-/** 规划工具工厂 - 创建任务管理工具 */
-export { createPlanningTools, TaskManager } from './core/planning-tools.js';
-
 /** 提示词构建器 - 模块化系统提示词构建 */
 export { PromptBuilder, buildSystemPrompt } from './core/prompt-builder.js';
 
@@ -75,7 +72,6 @@ export {
   ToolModule,
   SessionModule,
   MemoryModule,
-  PlanningModule,
   CompactionModule,
   SkillModule,
   PromptModule

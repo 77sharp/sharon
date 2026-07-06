@@ -253,4 +253,63 @@ describe('driveEFSM', () => {
       }),
     ).rejects.toThrow('no transition from "a1" has a passing guard');
   });
+
+  it('uses alternate sub-EFSM when an anchor fails (理念 6)', async () => {
+    const a1 = makeAnchor('a1');
+    const a2 = makeAnchor('a2'); // 将失败
+    const a3 = makeAnchor('a3');
+    const efsm: EFSMDefinition = {
+      anchors: [a1, a2, a3],
+      transitions: [
+        { from: 'a1', to: 'a2', name: 'a1->a2' },
+        { from: 'a2', to: 'a3', name: 'a2->a3' },
+      ],
+      start: 'a1',
+      goal: {
+        description: 'a3 produced output',
+        evaluate: (entities) => entities.some((e) => e.provenance?.anchorId === 'a3'),
+      },
+    };
+
+    // 备用子 EFSM：a2' → a3'（绕过失败的 a2）
+    const a2p = makeAnchor('a2p');
+    const a3p = makeAnchor('a3p');
+    const altSub: EFSMDefinition = {
+      anchors: [a2p, a3p],
+      transitions: [{ from: 'a2p', to: 'a3p', name: 'a2p->a3p' }],
+      start: 'a2p',
+      goal: { description: 'alt', evaluate: () => false },
+    };
+
+    const repo = makeRepo();
+    const executed: string[] = [];
+    let a2FailedOnce = false;
+
+    const result = await driveEFSM({
+      efsm,
+      repository: repo,
+      snapshots: [
+        { id: 'snap-pre', anchorId: 'a1', sessionId: 's1', entities: [makeEntity('pre', 'a1')], result: 'success', createdAt: Date.now() },
+      ],
+      executeAnchor: async (anchor) => {
+        executed.push(anchor.id);
+        if (anchor.id === 'a2' && !a2FailedOnce) {
+          a2FailedOnce = true;
+          throw new Error('a2 failed');
+        }
+        const out = makeEntity(`out-${anchor.id}`, anchor.id);
+        repo.add(out);
+        return makeContextMock(out);
+      },
+      onFailureReplan: async () => altSub,
+    });
+
+    // a1 → a2(失败) → a2p → a3p → a3 (splice 连接 a3p→a3)
+    expect(executed).toContain('a1');
+    expect(executed).toContain('a2');
+    expect(executed).toContain('a2p');
+    expect(executed).toContain('a3p');
+    expect(result.usedAlternatePath).toBe(true);
+    expect(result.goalReached).toBe(true);
+  });
 });

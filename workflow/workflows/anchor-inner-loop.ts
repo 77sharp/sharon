@@ -9,7 +9,7 @@
  * 5. executeTools — 如果有工具调用，执行并生成 tool_result 中间实体
  * 6. emitResponse — 从 anchorContext 的输出实体得到最终响应
  *
- * 兼容模式：当上下文未提供 anchorContext 时，回退到原有基于 SessionManager 的行为。
+ * 锚点上下文为唯一执行路径（compat mode 已于 P7 移除）。
  */
 import type { Workflow } from '../types.js';
 import { receiveInput } from '../steps/receive-input.js';

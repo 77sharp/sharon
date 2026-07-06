@@ -28,6 +28,8 @@ export class SnapshotModule implements IModule {
   private sessionId = '';
   /** 内存中的快照栈（与磁盘文件对应） */
   private stack: Snapshot[] = [];
+  /** 单调序列号，用于跨重启的快照顺序（不依赖 fs mtime 精度） */
+  private seqCounter = 0;
 
   async initialize(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
@@ -43,6 +45,7 @@ export class SnapshotModule implements IModule {
   setSessionId(sessionId: string): void {
     this.sessionId = sessionId;
     this.stack = [];
+    this.seqCounter = 0;
     fs.mkdir(this.sessionDir(), { recursive: true }).catch(() => {});
   }
 
@@ -70,16 +73,18 @@ export class SnapshotModule implements IModule {
       createdAt: Date.now(),
     };
     this.stack.push(snapshot);
-    await this.persistSnapshot(snapshot);
+    this.seqCounter++;
+    await this.persistSnapshot(snapshot, this.seqCounter);
     return snapshot;
   }
 
-  /** 持久化单个快照到磁盘 */
-  private async persistSnapshot(snapshot: Snapshot): Promise<void> {
+  /** 持久化单个快照到磁盘（附带单调 _seq 用于跨重启排序） */
+  private async persistSnapshot(snapshot: Snapshot, seq: number): Promise<void> {
     try {
       await fs.mkdir(this.sessionDir(), { recursive: true });
+      const payload = JSON.stringify({ ...snapshot, _seq: seq }, null, 2);
       const tmp = `${this.snapshotFile(snapshot.id)}.tmp.${process.pid}`;
-      await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+      await fs.writeFile(tmp, payload, 'utf-8');
       await fs.rename(tmp, this.snapshotFile(snapshot.id));
     } catch {
       // 写盘失败不阻塞主流程
@@ -126,25 +131,28 @@ export class SnapshotModule implements IModule {
       return null;
     }
 
-    const snapshots: Array<{ snapshot: Snapshot; mtime: number }> = [];
+    const snapshots: Array<{ snapshot: Snapshot; seq: number }> = [];
     for (const file of files) {
       if (!file.endsWith('.json')) continue;
       const filePath = path.join(this.sessionDir(), file);
       try {
         const raw = await fs.readFile(filePath, 'utf-8');
-        const parsed = JSON.parse(raw) as Snapshot;
+        const parsed = JSON.parse(raw) as Snapshot & { _seq?: number };
         if (!parsed || !parsed.id || !Array.isArray(parsed.entities)) continue;
-        const stat = await fs.stat(filePath);
-        snapshots.push({ snapshot: parsed, mtime: stat.mtimeMs });
+        const seq = typeof parsed._seq === 'number' ? parsed._seq : 0;
+        const { _seq, ...snapshot } = parsed;
+        snapshots.push({ snapshot, seq });
       } catch {
         // 损坏文件跳过
       }
     }
 
     if (snapshots.length === 0) return null;
-    // 按文件 mtime 升序（最后写入的为最近）
-    snapshots.sort((a, b) => a.mtime - b.mtime);
+    // 按单调 _seq 升序（最后写入的为最近）
+    snapshots.sort((a, b) => a.seq - b.seq);
     this.stack = snapshots.map((s) => s.snapshot);
+    // 续号：后续 capture 从最大 seq 之后继续
+    this.seqCounter = snapshots[snapshots.length - 1].seq;
     const last = snapshots[snapshots.length - 1].snapshot;
     const entity = this.ctx?.getModule<EntityModule>('entity');
     if (entity) {

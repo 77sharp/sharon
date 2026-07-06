@@ -55,6 +55,9 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   if (!toolModule || !session) {
     return { action: 'break', data: { error: 'Required modules not found' } };
   }
+  if (!ctx.anchorContext) {
+    return { action: 'break', data: { error: 'anchorContext is required (compat mode removed)' } };
+  }
 
   const toolManager = toolModule.getManager();
   const sessionManager = session.getManager();
@@ -62,19 +65,15 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   // 工具执行选项，包含中断信号
   const execOptions = {
     abortSignal: ctx.abortSignal,
-    timeout: (ctx.metadata.toolTimeout as number) || 30000,
-    maxRetries: (ctx.metadata.toolMaxRetries as number) || 0,
+    timeout: ctx.toolTimeout || 30000,
+    maxRetries: ctx.toolMaxRetries || 0,
   };
 
   // === 1. 处理结构化工具调用（来自 API 的 tool_calls） ===
-  const structuredCalls = ctx.metadata.toolCalls as Array<{
-    id: string;
-    type: string;
-    function: { name: string; arguments: string };
-  }> | undefined;
+  const structuredCalls = ctx.toolCalls;
 
-  const onToolCallStart = ctx.metadata.onToolCallStart as ((name: string, args: Record<string, unknown>) => void) | undefined;
-  const onToolResult = ctx.metadata.onToolResult as ((name: string, result: unknown) => void) | undefined;
+  const onToolCallStart = ctx.onToolCallStart;
+  const onToolResult = ctx.onToolResult;
 
   if (structuredCalls && structuredCalls.length > 0) {
     for (const tc of structuredCalls) {
@@ -108,11 +107,11 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
       }
     }
     // 清除已处理的结构化调用
-    delete ctx.metadata.toolCalls;
+    ctx.toolCalls = undefined;
   }
 
   // === 2. 处理文本格式的函数调用 ===
-  const assistantContent = ctx.metadata.assistantContent as string || '';
+  const assistantContent = ctx.assistantContent || '';
   const { calls: textCalls } = parseTextFunctionCalls(assistantContent);
 
   if (textCalls.length > 0) {
@@ -164,7 +163,7 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   const skillCalls = parseSkillCalls(assistantContent);
   if (skillCalls.length > 0 && skill) {
     const skillManager = skill.getManager();
-    const workspaceDir = ctx.metadata.workspaceDir as string || '';
+    const workspaceDir = ctx.workspaceDir || '';
 
     for (const sc of skillCalls) {
       const skillId = `skill_${sc.name}_${Date.now()}`;

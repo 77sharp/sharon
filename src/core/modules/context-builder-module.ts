@@ -1,17 +1,18 @@
 /**
  * 通用上下文构造模块（理念 7：每个锚点自己的上下文设计）
  *
- * P1 阶段：收敛实体→消息的映射逻辑，作为统一上下文构造能力。
- * P5 阶段：在此模块内实现基于 importance + 依赖距离 + token 预算的实体选择与裁剪。
+ * buildForAnchor：基于 importance + 依赖距离 + token 预算为单个锚点构造上下文。
+ * 让 ImportanceScorer 真正参与上下文裁剪，取代"按 type 全塞"。
  *
  * @module core/modules/context-builder-module
  */
 
 import type { IModule, ModuleContext } from '../module-registry.js';
-import type { PromptModule } from '../module-registry.js';
+import type { PromptModule, ToolModule } from '../module-registry.js';
 import type { AgentTool } from '../../types/agent.js';
 import type { Message } from '../../types/api.js';
-import type { DataEntity } from '../anchor/types.js';
+import type { Anchor, DataEntity } from '../anchor/types.js';
+import { ImportanceScorer } from '../anchor/importance-scorer.js';
 
 /** 数据实体 → API 消息映射 */
 export function entityToMessage(entity: DataEntity): Message | undefined {
@@ -47,26 +48,50 @@ export function entityToMessage(entity: DataEntity): Message | undefined {
   }
 }
 
+/** 粗略 token 估算：1 token ≈ 4 字符 */
+function estimateTokens(text: string): number {
+  return Math.ceil((text || '').length / 4);
+}
+
+/** buildForAnchor 输入 */
+export interface BuildForAnchorParams {
+  anchor: Anchor;
+  entities: DataEntity[];
+  tokenBudget: number;
+  systemStance?: DataEntity;
+  basePrompt?: string;
+  model?: string;
+  workspaceDir?: string;
+  language?: string;
+}
+
+/** buildForAnchor 输出 */
+export interface BuiltContext {
+  system: string;
+  messages: Message[];
+}
+
 /**
  * 通用上下文构造模块
- * P1: 提供实体→消息映射与系统提示词构建门面
- * P5: 增加基于重要性的实体选择与 token 预算裁剪
  */
 export class ContextBuilderModule implements IModule {
   readonly name = 'context';
 
+  private ctx: ModuleContext | null = null;
   private prompt: PromptModule | null = null;
+  private scorer = new ImportanceScorer();
 
   async initialize(ctx: ModuleContext): Promise<void> {
+    this.ctx = ctx;
     this.prompt = ctx.getModule<PromptModule>('prompt') ?? null;
   }
 
-  /** 获取 PromptModule（供需要直接操作 Section 的场景使用） */
+  /** 获取 PromptModule */
   getPromptBuilder(): PromptModule | null {
     return this.prompt;
   }
 
-  /** 构建系统提示词（委托 PromptModule，P5 在此基础上扩展锚点级裁剪） */
+  /** 构建系统提示词（委托 PromptModule） */
   async buildSystemPrompt(options: {
     basePrompt?: string;
     tools?: AgentTool[];
@@ -75,13 +100,70 @@ export class ContextBuilderModule implements IModule {
     language?: string;
     memoryDir?: string;
     memoryEnabled?: boolean;
-    planningEnabled?: boolean;
   }): Promise<string> {
     if (!this.prompt) throw new Error('ContextBuilderModule not initialized');
     return this.prompt.buildSystemPrompt(options);
   }
 
-  /** 将一组实体组装为 API 消息序列 */
+  /**
+   * 为单个锚点构造上下文（理念 7：per-anchor 上下文设计）
+   * 1. 按 anchor.availableTools 过滤工具，构建系统提示词
+   * 2. 附带锚点目标指引（promptTemplate）
+   * 3. 按 importance + 依赖距离排序实体，在 token 预算内选取并组装消息
+   */
+  async buildForAnchor(params: BuildForAnchorParams): Promise<BuiltContext> {
+    const { anchor, entities, tokenBudget, systemStance } = params;
+
+    // 1. 工具过滤
+    const allTools = this.fetchTools();
+    const allowed = new Set(anchor.availableTools);
+    const selectedTools =
+      allowed.size === 0
+        ? []
+        : allTools.filter((t) => allowed.has(t.name));
+
+    // 2. 系统提示词
+    const baseSystem = await this.buildSystemPrompt({
+      basePrompt: params.basePrompt,
+      tools: selectedTools,
+      model: params.model,
+      workspaceDir: params.workspaceDir,
+      language: params.language,
+    });
+
+    // 3. 锚点目标指引（取代占位 "Transform X into Y"）
+    const guidance = anchor.promptTemplate
+      ? `\n\n# Anchor Goal\n${anchor.promptTemplate}`
+      : '';
+    const stanceDirective = systemStance
+      ? `\n\n# Stance\n${typeof systemStance.content === 'string' ? systemStance.content : JSON.stringify(systemStance.content)}`
+      : '';
+
+    const system = baseSystem + guidance + stanceDirective;
+
+    // 4. 按 importance 排序实体
+    const repoLike = {
+      findById: (id: string) => entities.find((e) => e.id === id),
+    };
+    const scored = this.scorer.scoreAll(entities, repoLike);
+    const sorted = this.scorer.sortByImportance(scored);
+
+    // 5. 在 token 预算内组装消息
+    const messages: Message[] = [];
+    let used = estimateTokens(system);
+    for (const entity of sorted) {
+      const msg = entityToMessage(entity);
+      if (!msg) continue;
+      const t = estimateTokens(msg.content || '');
+      if (used + t > tokenBudget) continue; // 超预算则跳过该实体
+      messages.push(msg);
+      used += t;
+    }
+
+    return { system, messages };
+  }
+
+  /** 将一组实体组装为 API 消息序列（无预算裁剪，供简单场景使用） */
   buildMessagesFromEntities(entities: DataEntity[]): Message[] {
     const messages: Message[] = [];
     for (const entity of entities) {
@@ -91,9 +173,29 @@ export class ContextBuilderModule implements IModule {
     return messages;
   }
 
-  /** 单实体 → 消息（暴露给步骤直接使用） */
+  /** 单实体 → 消息 */
   entityToMessage(entity: DataEntity): Message | undefined {
     return entityToMessage(entity);
+  }
+
+  /** 上下文压缩（P5 占位：委托 CompactionModule 或简单截断，P7 完善） */
+  async compact(messages: Message[], budget: number): Promise<Message[]> {
+    if (messages.length <= 1) return messages;
+    const kept: Message[] = [];
+    let used = 0;
+    // 保留首条 system 与最近的消息
+    for (const m of messages) {
+      const t = estimateTokens(m.content || '');
+      if (used + t > budget && kept.length > 1) break;
+      kept.push(m);
+      used += t;
+    }
+    return kept;
+  }
+
+  private fetchTools(): AgentTool[] {
+    const toolModule = this.ctx?.getModule<ToolModule>('tools');
+    return toolModule ? toolModule.getManager().getAll() : [];
   }
 }
 

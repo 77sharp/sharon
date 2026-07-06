@@ -1,49 +1,41 @@
 /**
  * build-prompt 步骤单元测试
- * 覆盖锚点级工具过滤与兼容模式
+ * P7 后锚点上下文为唯一路径，ContextBuilderModule.buildForAnchor 被调用
  */
 
 import { describe, it, expect, vi } from 'vitest';
 import { buildPrompt } from './build-prompt.js';
 import type { WorkflowContext } from '../types.js';
 import type { AnchorContext, DataEntity } from '../../src/core/anchor/types.js';
-import type { AgentTool } from '../../src/types/agent.js';
-
-function createTool(name: string): AgentTool {
-  return {
-    name,
-    description: `${name} tool`,
-    parameters: {},
-    execute: vi.fn(),
-  };
-}
 
 function createContext(options: {
-  tools: AgentTool[];
-  availableTools?: string[];
   withAnchorContext?: boolean;
+  withContextBuilder?: boolean;
+  withPrompt?: boolean;
 }): WorkflowContext {
   const buildSystemPrompt = vi.fn().mockResolvedValue('system prompt');
-  const promptModule = { buildSystemPrompt } as unknown as import('../../src/core/module-registry.js').PromptModule;
+  const promptModule = options.withPrompt !== false
+    ? { buildSystemPrompt } as unknown as import('../../src/core/module-registry.js').PromptModule
+    : undefined;
 
-  const toolManager = {
-    getAll: () => options.tools,
-  };
-  const toolModule = {
-    getManager: () => toolManager,
-  } as unknown as import('../../src/core/module-registry.js').ToolModule;
+  const buildForAnchor = vi.fn().mockResolvedValue({
+    system: 'built system',
+    messages: [{ role: 'user', content: 'hello' }],
+  });
+  const contextBuilder = options.withContextBuilder !== false
+    ? { buildForAnchor } as unknown as import('../../src/core/modules/context-builder-module.js').ContextBuilderModule
+    : undefined;
 
-  const modules = new Map<string, unknown>([
-    ['prompt', promptModule],
-    ['tools', toolModule],
-  ]);
+  const modules = new Map<string, unknown>();
+  if (promptModule) modules.set('prompt', promptModule);
+  if (contextBuilder) modules.set('context', contextBuilder);
 
-  const anchorContext = options.withAnchorContext !== false && options.availableTools
+  const anchorContext = options.withAnchorContext !== false
     ? ({
         anchor: {
           id: 'anchor-1',
           name: 'test anchor',
-          availableTools: options.availableTools,
+          availableTools: ['read_file'],
         },
         getInputEntities: () => [] as DataEntity[],
         getIntermediateEntities: () => [] as DataEntity[],
@@ -64,50 +56,45 @@ function createContext(options: {
     snapshots: [],
     entityRepository: undefined,
     getModule: ((name: string) => modules.get(name)) as WorkflowContext['getModule'],
+    contextWindowSize: 2048,
     metadata: {},
   };
 }
 
 describe('buildPrompt', () => {
-  it('filters tools by anchor.availableTools when anchorContext exists', async () => {
-    const tools = [createTool('read_file'), createTool('web_search')];
-    const ctx = createContext({ tools, availableTools: ['read_file'], withAnchorContext: true });
-
-    await buildPrompt(ctx);
-
-    const promptModule = ctx.getModule<import('../../src/core/module-registry.js').PromptModule>('prompt');
-    expect(promptModule!.buildSystemPrompt).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tools: [tools[0]],
-      }),
-    );
+  it('breaks when PromptModule is missing', async () => {
+    const ctx = createContext({ withPrompt: false });
+    const result = await buildPrompt(ctx);
+    expect(result.action).toBe('break');
   });
 
-  it('passes all tools when anchorContext is not available', async () => {
-    const tools = [createTool('read_file'), createTool('web_search')];
-    const ctx = createContext({ tools, availableTools: undefined, withAnchorContext: false });
-
-    await buildPrompt(ctx);
-
-    const promptModule = ctx.getModule<import('../../src/core/module-registry.js').PromptModule>('prompt');
-    expect(promptModule!.buildSystemPrompt).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tools,
-      }),
-    );
+  it('breaks when anchorContext is missing (compat mode removed)', async () => {
+    const ctx = createContext({ withAnchorContext: false });
+    const result = await buildPrompt(ctx);
+    expect(result.action).toBe('break');
+    expect((result as { data?: { error?: string } }).data?.error).toContain('anchorContext');
   });
 
-  it('passes empty tool list when anchor.availableTools is empty', async () => {
-    const tools = [createTool('read_file'), createTool('web_search')];
-    const ctx = createContext({ tools, availableTools: [], withAnchorContext: true });
+  it('breaks when ContextBuilderModule is missing', async () => {
+    const ctx = createContext({ withContextBuilder: false });
+    const result = await buildPrompt(ctx);
+    expect(result.action).toBe('break');
+    expect((result as { data?: { error?: string } }).data?.error).toContain('ContextBuilderModule');
+  });
 
+  it('calls ContextBuilderModule.buildForAnchor and assembles messages', async () => {
+    const ctx = createContext({});
     await buildPrompt(ctx);
 
-    const promptModule = ctx.getModule<import('../../src/core/module-registry.js').PromptModule>('prompt');
-    expect(promptModule!.buildSystemPrompt).toHaveBeenCalledWith(
+    const contextBuilder = ctx.getModule<import('../../src/core/modules/context-builder-module.js').ContextBuilderModule>('context');
+    expect(contextBuilder!.buildForAnchor).toHaveBeenCalledWith(
       expect.objectContaining({
-        tools: [],
+        anchor: expect.objectContaining({ id: 'anchor-1' }),
+        tokenBudget: 2048,
       }),
     );
+    expect(ctx.messages).toHaveLength(2);
+    expect(ctx.messages[0]).toEqual({ role: 'system', content: 'built system' });
+    expect(ctx.messages[1]).toEqual({ role: 'user', content: 'hello' });
   });
 });

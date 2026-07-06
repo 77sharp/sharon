@@ -25,7 +25,6 @@ import {
   ToolModule,
   SessionModule,
   MemoryModule,
-  PlanningModule,
   CompactionModule,
   SkillModule,
   PromptModule,
@@ -41,7 +40,6 @@ import {
   type ToolRegistryLike,
 } from './anchor/anchor-planner.js';
 import { AnchorContextImpl } from './anchor/anchor-context.js';
-import { StanceTransformer } from './anchor/stance-transformer.js';
 import type { Anchor, AnchorContext, DataEntity, EntityRepository, Snapshot } from './anchor/types.js';
 import { LlmModule } from './modules/llm-module.js';
 import { EntityModule } from './modules/entity-module.js';
@@ -49,6 +47,8 @@ import { ContextBuilderModule } from './modules/context-builder-module.js';
 import { AnchorPlannerModule } from './modules/anchor-planner-module.js';
 import { WorkspaceSyncModule } from './modules/workspace-sync-module.js';
 import { SnapshotModule } from './modules/snapshot-module.js';
+import { ToolRegistrarModule } from './modules/tool-registrar-module.js';
+import { StanceModule } from './modules/stance-module.js';
 import { driveEFSM } from '../../workflow/engine/efsm-driver.js';
 
 /**
@@ -96,7 +96,6 @@ export class WorkflowEngine {
       memoryEnabled: config?.memoryEnabled !== false,
       toolTimeout: config?.toolTimeout || 30000,
       toolMaxRetries: config?.toolMaxRetries || 0,
-      planningEnabled: config?.planningEnabled !== false,
       compactionEnabled: config?.compactionEnabled !== false,
       contextWindowSize: config?.contextWindowSize || 16384,
       workspaceDir: config?.workspaceDir,
@@ -119,7 +118,6 @@ export class WorkflowEngine {
       temperature: config.temperature,
       memoryEnabled: config.memoryEnabled,
       memoryDir: config.memoryDir,
-      planningEnabled: config.planningEnabled,
       compactionEnabled: config.compactionEnabled !== false,
       contextWindowSize: config.contextWindowSize,
       workspaceDir: config.workspaceDir || '',
@@ -142,10 +140,11 @@ export class WorkflowEngine {
     registry.register(new SnapshotModule());
     // 业务模块
     registry.register(new ToolModule());
+    registry.register(new ToolRegistrarModule());
+    registry.register(new StanceModule());
     registry.register(new SessionModule());
     registry.register(new SkillModule());
     registry.register(new MemoryModule());
-    registry.register(new PlanningModule());
     registry.register(new CompactionModule());
 
     return registry;
@@ -251,10 +250,6 @@ export class WorkflowEngine {
     return this.config.memoryEnabled === true;
   }
 
-  isPlanningEnabled(): boolean {
-    return this.config.planningEnabled === true;
-  }
-
   isCompactionEnabled(): boolean {
     return this.config.compactionEnabled !== false;
   }
@@ -283,25 +278,6 @@ export class WorkflowEngine {
       tools.unregister('memory_search');
       tools.unregister('memory_read');
       tools.unregister('memory_list');
-    }
-  }
-
-  enablePlanning(): void {
-    this.config.planningEnabled = true;
-    const ctx = this.registry.getContext();
-    ctx.config.planningEnabled = true;
-  }
-
-  disablePlanning(): void {
-    this.config.planningEnabled = false;
-    const ctx = this.registry.getContext();
-    ctx.config.planningEnabled = false;
-    const tools = this.getModule<ToolModule>('tools')?.getManager();
-    if (tools) {
-      tools.unregister('task_create');
-      tools.unregister('task_update');
-      tools.unregister('task_list');
-      tools.unregister('task_remove');
     }
   }
 
@@ -380,6 +356,7 @@ export class WorkflowEngine {
 
   /**
    * 构建单锚点工作流上下文
+   * P7：使用类型化字段而非 metadata 弱类型传值
    */
   private buildAnchorWorkflowContext(
     userMessage: string,
@@ -391,41 +368,7 @@ export class WorkflowEngine {
     const session = this.getModule<SessionModule>('session');
     const sessionMessages = session?.getManager().getMessages() || [];
 
-    const metadata: Record<string, unknown> = {
-      model: this.config.defaultModel,
-      maxTokens: this.config.maxTokens,
-      temperature: this.config.temperature,
-      basePrompt: this.config.systemPrompt,
-      workspaceDir: this.config.workspaceDir || '',
-      toolTimeout: this.config.toolTimeout,
-      toolMaxRetries: this.config.toolMaxRetries,
-      memoryEnabled: this.config.memoryEnabled,
-      planningEnabled: this.config.planningEnabled,
-      language: this.config.systemPrompt?.includes('Chinese') ? 'zh' : undefined,
-    };
-
-    if (isStreaming) {
-      metadata.onStreamDelta = (text: string) => {
-        this.emitEvent({ type: 'stream_delta', data: { text } });
-      };
-      metadata.onToolCallStart = (name: string, args: Record<string, unknown>) => {
-        this.emitEvent({
-          type: 'tool_call',
-          data: { name, arguments: JSON.stringify(args) },
-        });
-      };
-      metadata.onToolResult = (name: string, result: unknown) => {
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        const success =
-          typeof result === 'object' && result !== null && 'error' in result ? false : true;
-        this.emitEvent({
-          type: 'tool_result',
-          data: { name, success, result: resultStr },
-        });
-      };
-    }
-
-    return {
+    const ctx: WorkflowContext = {
       userInput: userMessage,
       messages: [],
       sessionMessages: sessionMessages as any,
@@ -437,10 +380,44 @@ export class WorkflowEngine {
       abortSignal: this.abortController?.signal,
       anchorContext,
       getModule: ((name: string) => this.registry.get(name)) as <T>(name: string) => T | undefined,
-      metadata,
       snapshots,
       entityRepository: repository,
+      // 类型化配置字段
+      model: this.config.defaultModel,
+      maxTokens: this.config.maxTokens,
+      temperature: this.config.temperature,
+      basePrompt: this.config.systemPrompt,
+      workspaceDir: this.config.workspaceDir || '',
+      toolTimeout: this.config.toolTimeout,
+      toolMaxRetries: this.config.toolMaxRetries,
+      memoryEnabled: this.config.memoryEnabled,
+      language: this.config.systemPrompt?.includes('Chinese') ? 'zh' : undefined,
+      // 扩展元数据（核心字段已类型化）
+      metadata: {},
     };
+
+    if (isStreaming) {
+      ctx.onStreamDelta = (text: string) => {
+        this.emitEvent({ type: 'stream_delta', data: { text } });
+      };
+      ctx.onToolCallStart = (name: string, args: Record<string, unknown>) => {
+        this.emitEvent({
+          type: 'tool_call',
+          data: { name, arguments: JSON.stringify(args) },
+        });
+      };
+      ctx.onToolResult = (name: string, result: unknown) => {
+        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
+        const success =
+          typeof result === 'object' && result !== null && 'error' in result ? false : true;
+        this.emitEvent({
+          type: 'tool_result',
+          data: { name, success, result: resultStr },
+        });
+      };
+    }
+
+    return ctx;
   }
 
   /**
@@ -613,6 +590,14 @@ Input: ${input}`;
       repository,
       snapshots,
       executeAnchor,
+      onFailureReplan: async (failed) => {
+        // 理念 6：失败回退后生成备用子路径，splice 进 EFSM 继续
+        try {
+          return await plannerModule.replan(failed, [failed.id]);
+        } catch {
+          return null;
+        }
+      },
     });
 
     if (!goalReached) {
@@ -631,8 +616,12 @@ Input: ${input}`;
       repository.add(draftOutput);
     }
 
-    const stanceTransformer = new StanceTransformer();
-    const finalOutput = stanceTransformer.transform(draftOutput, systemStance);
+    // stance 转换（理念 7：通过 StanceModule，LLM 流式上下文点；诚实 llm 标记）
+    const stanceModule = this.getModule<StanceModule>('stance');
+    if (!stanceModule) {
+      throw new Error('StanceModule not available (StanceTransformer fallback removed in P7)');
+    }
+    const finalOutput = await stanceModule.apply(draftOutput, systemStance);
     repository.add(finalOutput);
 
     // 任务级增量同步：把任务过程中产出/修改的工作目录文件回写为实体（理念 2）
@@ -646,7 +635,7 @@ Input: ${input}`;
     return {
       finalOutput,
       hasToolCalls: lastCtx?.hasToolCalls ?? false,
-      lastFinishReason: (lastCtx?.metadata.lastFinishReason as string) || 'stop',
+      lastFinishReason: lastCtx?.lastFinishReason || 'stop',
     };
   }
 
@@ -764,10 +753,6 @@ Input: ${input}`;
       }),
       ...(msg.toolCallId && { toolCallId: msg.toolCallId }),
     }));
-  }
-
-  getTaskSummary(): string {
-    return this.getModule<PlanningModule>('planning')?.getManager().getSummary() || 'No tasks.';
   }
 
   getCompactionStatus(): {

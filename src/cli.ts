@@ -18,9 +18,8 @@
  * - SHARON_MEMORY_ENABLED: 是否启用记忆系统（默认: true）
  * - SHARON_MEMORY_DIR: 记忆存储目录
  * - SHARON_WORKSPACE_DIR: 工作空间目录
- * - SHARON_PLANNING_ENABLED: 是否启用任务规划（默认: true）
  * - SHARON_TOOL_TIMEOUT: 工具执行超时（毫秒，默认: 30000）
- * - SHARON_TOOL_MAX_RETRIES: 工具最大重试次数（默认: 0）
+ * - SHARON_TOOL_MAX_RETRIES: 工具最大重试次数（默认: 0)
  */
 
 import { Agent } from './core/agent.js';
@@ -41,7 +40,6 @@ import { SharonTUI } from './ui/tui.js';
  * - 内置工具（Shell、文件、时间、Python 等）由 ToolModule 自动注册
  * - Web 工具（网络搜索、网页抓取等）由 ToolModule 自动注册
  * - 记忆工具由 MemoryModule 在初始化时通过 ModuleContext 注册
- * - 规划工具由 PlanningModule 在初始化时通过 ModuleContext 注册
  * - 技能系统由 SkillModule 自动注册内置技能
  * - 无需手动调用 getTools().register()
  * 
@@ -57,14 +55,13 @@ async function main(): Promise<void> {
     memoryDir: process.env.SHARON_MEMORY_DIR,
     memoryEnabled: process.env.SHARON_MEMORY_ENABLED !== 'false',
     workspaceDir: process.env.SHARON_WORKSPACE_DIR,
-    planningEnabled: process.env.SHARON_PLANNING_ENABLED !== 'false',
     compactionEnabled: process.env.SHARON_COMPACTION_ENABLED !== 'false',
     contextWindowSize: process.env.SHARON_CONTEXT_WINDOW ? parseInt(process.env.SHARON_CONTEXT_WINDOW, 10) : undefined,
     toolTimeout: process.env.SHARON_TOOL_TIMEOUT ? parseInt(process.env.SHARON_TOOL_TIMEOUT, 10) : 30000,
     toolMaxRetries: process.env.SHARON_TOOL_MAX_RETRIES ? parseInt(process.env.SHARON_TOOL_MAX_RETRIES, 10) : 0
   });
 
-  // 初始化所有模块（工具、记忆、规划、压缩、技能、LLM、实体等通过 ModuleRegistry 自动注册）
+  // 初始化所有模块（工具、记忆、压缩、技能、LLM、实体等通过 ModuleRegistry 自动注册）
   await engine.initialize();
 
   // Agent 作为薄门面供 TUI 兼容使用

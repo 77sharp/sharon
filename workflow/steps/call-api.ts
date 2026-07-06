@@ -12,11 +12,14 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
   if (!api || !session) {
     return { action: 'break', data: { error: 'Required modules not found' } };
   }
+  if (!ctx.anchorContext) {
+    return { action: 'break', data: { error: 'anchorContext is required (compat mode removed)' } };
+  }
 
   const client = api.getClient();
-  const model = ctx.metadata.model as string || '';
-  const maxTokens = (ctx.metadata.maxTokens as number) || 4096;
-  const temperature = (ctx.metadata.temperature as number) || 0.7;
+  const model = ctx.model || '';
+  const maxTokens = ctx.maxTokens || 4096;
+  const temperature = ctx.temperature || 0.7;
 
   // 获取所有可用的工具定义
   const toolModule = ctx.getModule<import('../../src/core/module-registry.js').ToolModule>('tools');
@@ -38,8 +41,7 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
     }, ctx.abortSignal)) {
       if (typeof chunk === 'string') {
         fullContent += chunk;
-        const onStreamDelta = ctx.metadata.onStreamDelta as ((text: string) => void) | undefined;
-        onStreamDelta?.(chunk);
+        ctx.onStreamDelta?.(chunk);
       } else if (typeof chunk === 'object' && chunk !== null && 'type' in chunk) {
         const ev = chunk as { type: string; data?: unknown };
         if (ev.type === 'tool_call_start') {
@@ -72,8 +74,8 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
       }
     }
 
-    ctx.metadata.fullContent = fullContent;
-    ctx.metadata.lastFinishReason = lastFinishReason;
+    ctx.fullContent = fullContent;
+    ctx.lastFinishReason = lastFinishReason;
 
     if (toolCallsAccum.length > 0) {
       ctx.hasToolCalls = true;
@@ -91,7 +93,7 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
           arguments: args
         });
       }
-      ctx.metadata.toolCalls = parsedToolCalls.map(tc => ({
+      ctx.toolCalls = parsedToolCalls.map(tc => ({
         id: tc.id,
         type: 'function' as const,
         function: { name: tc.name, arguments: JSON.stringify(tc.arguments) }
@@ -108,7 +110,7 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
           content: {
             role: 'assistant',
             content: fullContent,
-            toolCalls: ctx.metadata.toolCalls,
+            toolCalls: ctx.toolCalls,
           },
           provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
           summary: `Assistant tool call: ${parsedToolCalls.map(tc => tc.name).join(', ')}`,
@@ -118,7 +120,7 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
     } else {
       ctx.hasToolCalls = false;
       ctx.finalResponse = fullContent;
-      ctx.metadata.assistantContent = fullContent;
+      ctx.assistantContent = fullContent;
 
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');
       const assistantMsg = createAssistantMessage(fullContent);
@@ -156,8 +158,8 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
 
     if (hasToolCalls && message.toolCalls) {
       ctx.hasToolCalls = true;
-      ctx.metadata.toolCalls = message.toolCalls;
-      ctx.metadata.assistantContent = message.content || '';
+      ctx.toolCalls = message.toolCalls;
+      ctx.assistantContent = message.content || '';
 
       // 将带工具调用的助手消息加入会话
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');
@@ -196,7 +198,7 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
     } else {
       ctx.hasToolCalls = false;
       ctx.finalResponse = message.content || '';
-      ctx.metadata.assistantContent = ctx.finalResponse;
+      ctx.assistantContent = ctx.finalResponse;
 
       // 将普通文本回复加入会话
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');

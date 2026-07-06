@@ -12,6 +12,7 @@
  * @module core/modules/anchor-planner-module
  */
 
+import { randomUUID } from 'node:crypto';
 import type { IModule, ModuleContext } from '../module-registry.js';
 import { AnchorPlanner, type PlanningLLM, type ToolRegistryLike, type ToolDescription } from '../anchor/anchor-planner.js';
 import type {
@@ -23,6 +24,7 @@ import type {
   Transition,
 } from '../anchor/types.js';
 import type { LlmModule } from './llm-module.js';
+import type { ToolRegistrarModule, ToolCapability } from './tool-registrar-module.js';
 
 /**
  * 锚点规划模块
@@ -48,20 +50,54 @@ export class AnchorPlannerModule implements IModule {
 
   /**
    * 备用子路径再规划（理念 6）
-   * P2 占位：P6 实现，生成绕过 failed 锚点的子 EFSM 并 splice 进主 EFSM
+   * 从失败锚点的输入/输出需求重建 start/goal 实体，重新规划一条子 EFSM。
+   * driveEFSM 将其 splice 进主 EFSM 替换失败锚点，沿备用路径继续。
    */
   async replan(failed: Anchor, _exclude: string[]): Promise<EFSMDefinition> {
-    throw new Error(
-      `AnchorPlannerModule.replan not implemented yet (P6). Failed anchor: ${failed.id}`,
-    );
+    const startReq = failed.inputEntities[0];
+    const goalReq = failed.outputEntity;
+    if (!startReq || !goalReq) {
+      throw new Error('cannot replan: failed anchor lacks input/output requirements');
+    }
+    const startEntity: DataEntity = {
+      id: `replan_start_${randomUUID().slice(0, 8)}`,
+      type: startReq.type,
+      content: startReq.description,
+      provenance: { anchorId: 'replan', llm: false },
+      verified: false,
+      dependencies: [],
+      createdAt: Date.now(),
+      summary: startReq.description,
+    };
+    const goalEntity: DataEntity = {
+      id: `replan_goal_${randomUUID().slice(0, 8)}`,
+      type: goalReq.type,
+      content: '',
+      provenance: { anchorId: 'replan', llm: false },
+      verified: false,
+      dependencies: [],
+      createdAt: Date.now(),
+      summary: goalReq.description,
+    };
+    return this.plan(startEntity, goalEntity);
   }
 
   /**
-   * 构建工具注册表适配器（plan 时惰性从 ToolModule 解析）
-   * P2: 从 ToolModule 取工具描述；P4 将接入 ToolRegistrarModule.describeCapabilities
+   * 构建工具注册表适配器（plan 时惰性从 ToolRegistrarModule 解析）
+   * 理念 4：通过 describeCapabilities 获取真实工具 + 内禀能力，取代合成工具 hack
    */
   private buildToolRegistry(): ToolRegistryLike {
     if (!this.ctx) throw new Error('AnchorPlannerModule not initialized');
+    // 优先用 ToolRegistrarModule.describeCapabilities（P4）
+    const registrar = this.ctx.getModule<ToolRegistrarModule>('tool-registrar');
+    if (registrar) {
+      const caps: ToolCapability[] = registrar.describeCapabilities();
+      return {
+        getAll: () =>
+          caps.map((c) => ({ name: c.name, description: c.description })),
+      };
+    }
+    // 回退：直接从 ToolModule 取（未注册 ToolRegistrarModule 时）
     const tools = this.ctx.getModule<{
       name: string;
       getManager(): { getAll(): { name: string; description: string }[] };
@@ -70,12 +106,7 @@ export class AnchorPlannerModule implements IModule {
     const realTools: ToolDescription[] = mgr
       ? mgr.getAll().map((t) => ({ name: t.name, description: t.description }))
       : [];
-    // 占位能力：P4 由 ToolRegistrarModule 注册的真实能力替代
-    const synthetic: ToolDescription = {
-      name: 'generate_final_output',
-      description: 'Generate final_output from user_input',
-    };
-    return { getAll: () => [...realTools, synthetic] };
+    return { getAll: () => realTools };
   }
 
   /**
@@ -125,14 +156,18 @@ Return ONLY a JSON array of objects with "type" and "description" fields, for ex
 
   /**
    * 组装 EFSMDefinition
+   * - 为每个锚点生成具体的 promptTemplate（取代占位 "Transform X into Y"）
    * - 主路径 transition 串联相邻锚点，guard 检查源锚点 output 已产出
    * - goal 检查终端锚点 output 已产出
    */
   private assembleEFSM(anchors: Anchor[], goalEntity: DataEntity): EFSMDefinition {
+    // 丰富每个锚点的 promptTemplate（理念 7：per-anchor 上下文设计）
+    const enrichedAnchors = anchors.map((a) => this.enrichPromptTemplate(a));
+
     const transitions: Transition[] = [];
-    for (let i = 0; i < anchors.length - 1; i++) {
-      const from = anchors[i];
-      const to = anchors[i + 1];
+    for (let i = 0; i < enrichedAnchors.length - 1; i++) {
+      const from = enrichedAnchors[i];
+      const to = enrichedAnchors[i + 1];
       const guard: GuardCondition = {
         description: `Output of anchor "${from.name}" exists`,
         evaluate: (ctx) => !!ctx.getOutput(),
@@ -145,7 +180,7 @@ Return ONLY a JSON array of objects with "type" and "description" fields, for ex
       });
     }
 
-    const terminalId = anchors[anchors.length - 1]?.id ?? '';
+    const terminalId = enrichedAnchors[enrichedAnchors.length - 1]?.id ?? '';
     const goal: GoalCondition = {
       description: `Terminal anchor "${terminalId}" produced output (${goalEntity.type})`,
       evaluate: (entities) =>
@@ -154,7 +189,34 @@ Return ONLY a JSON array of objects with "type" and "description" fields, for ex
         ),
     };
 
-    return { anchors, transitions, start: anchors[0]?.id ?? '', goal };
+    return {
+      anchors: enrichedAnchors,
+      transitions,
+      start: enrichedAnchors[0]?.id ?? '',
+      goal,
+    };
+  }
+
+  /**
+   * 为锚点生成具体的 promptTemplate（取代占位 "Transform X into Y"）
+   * 基于 input/output 实体需求与可用工具描述
+   */
+  private enrichPromptTemplate(anchor: Anchor): Anchor {
+    const inputDesc = anchor.inputEntities
+      .map((r) => `${r.type}${r.subtype ? `/${r.subtype}` : ''}`)
+      .join(', ');
+    const outputDesc = `${anchor.outputEntity.type}${anchor.outputEntity.subtype ? `/${anchor.outputEntity.subtype}` : ''}`;
+    const toolsDesc =
+      anchor.availableTools.length > 0
+        ? `\nUse only these tools: ${anchor.availableTools.join(', ')}.`
+        : '\nNo external tools; produce the output directly.';
+
+    const promptTemplate = `Transform ${inputDesc || 'input'} into ${outputDesc}.` +
+      `\nGoal: ${anchor.outputEntity.description}` +
+      toolsDesc +
+      `\nProduce a ${anchor.outputEntity.type} entity as output.`;
+
+    return { ...anchor, promptTemplate };
   }
 }
 

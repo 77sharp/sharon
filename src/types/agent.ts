@@ -234,7 +234,6 @@ export interface AgentConfig {
   workspaceDir?: string;
   toolTimeout?: number;
   toolMaxRetries?: number;
-  planningEnabled?: boolean;
   contextWindowSize?: number;
   compactionEnabled?: boolean;
 }

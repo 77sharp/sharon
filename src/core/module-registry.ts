@@ -13,7 +13,6 @@
  * - ToolModule: 工具管理器（tools）
  * - SessionModule: 会话管理器（session）
  * - MemoryModule: 记忆系统（memory）
- * - PlanningModule: 任务规划（planning）
  * - CompactionModule: 对话压缩（compaction）
  * - SkillModule: 技能管理（skill）
  * - PromptModule: 提示词构建（prompt）
@@ -28,7 +27,6 @@ import { webTools } from './web-tools.js';
 import { SessionManager } from './session-manager.js';
 import { MemoryManager } from './memory-manager.js';
 import { createMemoryTools } from './memory-tools.js';
-import { TaskManager, createPlanningTools } from './planning-tools.js';
 import { CompactionManager } from './compaction.js';
 import { getSkillManager, SkillManager } from './skill-manager.js';
 import { registerBundledSkills } from './bundled-skills.js';
@@ -131,7 +129,6 @@ export interface ModuleContext {
  * const registry = new ModuleRegistry({
  *   apiUrl: 'http://localhost:7333',
  *   memoryEnabled: true,
- *   planningEnabled: true,
  * });
  *
  * registry.register(new ApiModule());
@@ -384,7 +381,7 @@ export class ApiModule implements IModule {
  * - registerWebTools: 是否注册 Web 工具（默认 true）
  *
  * 模块间协作：
- * - MemoryModule 和 PlanningModule 在初始化时会获取此模块来注册各自的工具
+ * - MemoryModule 在初始化时会获取此模块来注册各自的工具
  *
  * @example
  * ```typescript
@@ -549,65 +546,6 @@ export class MemoryModule implements IModule {
 }
 
 /**
- * 规划模块适配器
- * 封装 TaskManager + 规划工具，提供任务规划和追踪能力
- *
- * 配置项：
- * - planningEnabled: 是否启用规划功能（默认 false）
- *
- * 模块间协作：
- * - 在 initialize 中通过 ctx.getModule<ToolModule>('tools') 获取工具模块
- * - 将规划工具（task_create, task_update, task_list, task_remove）注册到 ToolManager
- *
- * @example
- * ```typescript
- * const planningModule = new PlanningModule();
- * registry.register(planningModule);  // 必须在 ToolModule 之后注册
- * await registry.initializeAll();
- *
- * const manager = planningModule.getManager();
- * const task = manager.create('实现用户登录功能', 'high');
- * ```
- */
-export class PlanningModule implements IModule {
-  /** 模块标识 */
-  readonly name = 'planning';
-
-  /** 任务管理器实例 */
-  private manager: TaskManager | null = null;
-
-  /** 初始化：创建 TaskManager 并可选地注册规划工具到 ToolModule */
-  async initialize(ctx: ModuleContext): Promise<void> {
-    const planningEnabled = ctx.config.planningEnabled === true;
-
-    this.manager = new TaskManager();
-
-    if (planningEnabled) {
-      const toolModule = ctx.getModule<ToolModule>('tools');
-      if (toolModule) {
-        const toolManager = toolModule.getManager();
-        const planningTools = createPlanningTools();
-        for (const tool of Object.values(planningTools)) {
-          try {
-            toolManager.register(tool as AgentTool);
-          } catch {
-            // 忽略重复注册错误
-          }
-        }
-      }
-    }
-  }
-
-  /** 获取任务管理器实例 */
-  getManager(): TaskManager {
-    if (!this.manager) {
-      throw new Error('PlanningModule not initialized. Call initialize() first.');
-    }
-    return this.manager;
-  }
-}
-
-/**
  * 压缩模块适配器
  * 封装 CompactionManager，提供对话压缩能力
  *
@@ -736,7 +674,7 @@ export class PromptModule implements IModule {
 
   /**
    * 构建完整系统提示词的便捷方法
-   * 整合身份定义、环境信息、工具指引、记忆指引、规划指引等所有 Section
+   * 整合身份定义、环境信息、工具指引、记忆指引等所有 Section
    *
    * @param options - 构建选项
    * @param options.tools - 已注册的工具列表，用于生成工具指引
@@ -745,7 +683,6 @@ export class PromptModule implements IModule {
    * @param options.language - 回复语言设置（如 'zh', 'en'）
    * @param options.memoryDir - 记忆存储目录
    * @param options.memoryEnabled - 是否启用了记忆功能
-   * @param options.planningEnabled - 是否启用了规划功能
    * @returns 构建完成的完整系统提示词字符串
    */
   async buildSystemPrompt(options: {
@@ -756,7 +693,6 @@ export class PromptModule implements IModule {
     language?: string;
     memoryDir?: string;
     memoryEnabled?: boolean;
-    planningEnabled?: boolean;
   }): Promise<string> {
     return buildSystemPrompt(options);
   }

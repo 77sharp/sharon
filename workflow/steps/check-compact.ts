@@ -23,7 +23,7 @@ export async function checkCompact(ctx: WorkflowContext): Promise<StepResult> {
     return { action: 'continue' };
   }
 
-  const model = ctx.metadata.model as string || '';
+  const model = ctx.model || '';
   if (!model) {
     return { action: 'continue' };
   }

@@ -361,30 +361,6 @@ export function buildMemoryGuidanceSection(hasMemoryTools: boolean, memoryDir?: 
 }
 
 /**
- * 构建规划指引 Section 内容
- * 指导 AI 如何使用任务规划工具管理复杂工作
- *
- * 仅在规划工具已注册时生成内容
- *
- * @param hasPlanningTools - 是否注册了规划相关工具
- * @returns 规划指引文本
- */
-export function buildPlanningGuidanceSection(hasPlanningTools: boolean): string {
-  if (!hasPlanningTools) return '';
-
-  return `# Task Planning
-
-For complex multi-step tasks, use the planning tools to organize your work:
-
-Planning workflow:
-1. Analyze the user's request
-2. Break it into specific, actionable steps
-3. Create tasks for each step
-4. Execute tasks one at a time, marking progress
-5. Report results when all tasks are completed`;
-}
-
-/**
  * 构建系统提醒 Section 内容
  * 通用行为提醒和注意事项
  *
@@ -515,7 +491,6 @@ export async function buildSystemPrompt(options: {
   language?: string;
   memoryDir?: string;
   memoryEnabled?: boolean;
-  planningEnabled?: boolean;
 }): Promise<string> {
   const builder = PromptBuilder.getInstance();
   builder.clear();
@@ -553,28 +528,16 @@ export async function buildSystemPrompt(options: {
         priority: 40
       });
     }
-
-    // 5. 规划指引（如果有规划工具）
-    const hasPlanningTools = options.tools?.some(t =>
-      t.name === 'task_create' || t.name === 'task_update' || t.name === 'task_list'
-    );
-    if (hasPlanningTools) {
-      builder.addSection({
-        name: 'planning_guidance',
-        content: buildPlanningGuidanceSection(true),
-        priority: 50
-      });
-    }
   }
 
-  // 6. 系统提醒
+  // 5. 系统提醒
   builder.addSection({
     name: 'system_reminders',
     content: buildSystemRemindersSection(),
     priority: 60
   });
 
-  // 7. 语言设置（最低优先级，覆盖其他）
+  // 6. 语言设置（最低优先级，覆盖其他）
   if (options.language) {
     builder.addSection({
       name: 'language',

@@ -135,19 +135,24 @@ describe('AnchorPlannerModule', () => {
     expect(efsm.start).toBe(efsm.anchors[0].id);
   });
 
-  it('replan throws not-implemented in P2', async () => {
+  it('replan returns an alternate sub-EFSM from failed anchor requirements', async () => {
     const llm = createLlmMock('[]');
-    const mod = createModule(llm, []);
-    const anchor = {
-      id: 'a1',
-      name: 'a1',
-      inputEntities: [],
-      outputEntity: { type: 'draft_output', mustExist: false, description: '' },
+    const mod = createModule(llm, [
+      { name: 'generate_final_output', description: 'Generate final_output from user_input' },
+    ]);
+    const failedAnchor = {
+      id: 'a-failed',
+      name: 'failed',
+      inputEntities: [{ type: 'user_input', mustExist: true, description: 'user input' }],
+      outputEntity: { type: 'final_output', mustExist: false, description: 'final output' },
       promptTemplate: '',
       availableTools: [],
       maxRounds: 5,
       verifiers: [],
     };
-    await expect(mod.replan(anchor as never, [])).rejects.toThrow('not implemented');
+    const altSub = await mod.replan(failedAnchor as never, [failedAnchor.id]);
+    expect(altSub.anchors.length).toBeGreaterThanOrEqual(1);
+    expect(altSub.start).toBe(altSub.anchors[0].id);
+    expect(altSub.goal).toBeDefined();
   });
 });
