@@ -59,6 +59,9 @@ export class ApiClient {
   /** API 服务器基础 URL（不含尾部斜杠） */
   private baseUrl: string;
 
+  /** OpenAI 兼容的聊天/模型端点基础 URL */
+  private chatBaseUrl: string;
+
   /**
    * 创建 API 客户端实例
    * @param baseUrl - API 服务器地址，默认为 http://localhost:7333
@@ -66,6 +69,18 @@ export class ApiClient {
   constructor(baseUrl: string = 'http://localhost:7333') {
     // 移除末尾斜杠以保持 URL 一致性
     this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.chatBaseUrl = this.baseUrl;
+  }
+
+  /**
+   * 解析聊天端点 URL
+   * 如果状态接口返回了 llamaPort，则使用对应的 llama-server 地址
+   */
+  private resolveChatBaseUrl(status: ServerStatus): void {
+    if (status.llamaPort) {
+      const host = status.llamaHost || 'localhost';
+      this.chatBaseUrl = `http://${host}:${status.llamaPort}`;
+    }
   }
 
   /**
@@ -86,7 +101,9 @@ export class ApiClient {
     if (!response.ok) {
       throw new Error(`Failed to get status: ${response.status}`);
     }
-    return response.json() as Promise<ServerStatus>;
+    const status = (await response.json()) as ServerStatus;
+    this.resolveChatBaseUrl(status);
+    return status;
   }
 
   /**
@@ -104,7 +121,7 @@ export class ApiClient {
    * ```
    */
   async getModels(): Promise<ModelListResponse> {
-    const response = await fetch(`${this.baseUrl}/v1/models`);
+    const response = await fetch(`${this.chatBaseUrl}/v1/models`);
     if (!response.ok) {
       throw new Error(`Failed to get models: ${response.status}`);
     }
@@ -156,7 +173,7 @@ export class ApiClient {
       stream: false
     });
 
-    const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+    const response = await fetch(`${this.chatBaseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(apiRequest)
@@ -196,7 +213,7 @@ export class ApiClient {
       stream: true
     });
 
-    const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+    const response = await fetch(`${this.chatBaseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(apiRequest),

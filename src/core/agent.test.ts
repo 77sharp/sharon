@@ -180,10 +180,11 @@ describe('Agent', () => {
    * 验证消息发送的完整流程
    */
   describe('sendMessage', () => {
-    /** 验证发送消息后收到 AI 响应 */
-    it('should send message and receive response', async () => {
+    /** 验证发送消息后收到经 stance 转换的最终响应 */
+    it('should send message and receive final response', async () => {
       const response = await agent.sendMessage('Hello');
-      expect(response).toBe('Test response');
+      expect(response).toContain('Test response');
+      expect(response).toContain('friendly');
     });
 
     /** 验证用户消息被添加到会话历史 */
@@ -302,6 +303,8 @@ describe('Agent', () => {
       const endEvent = events.find((e) => e.type === 'stream_end');
       expect(endEvent).toBeDefined();
       expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
+      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('Hello world');
+      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('friendly');
     });
 
     /** 验证流式工具调用会被执行并发事件 */
@@ -309,10 +312,10 @@ describe('Agent', () => {
       const events: AgentEvent[] = [];
       agent.onEvent((event) => events.push(event));
 
-      // 注册一个简单的测试工具
+      // 注册一个简单的测试工具，描述需覆盖 user_input -> final_output 才能被锚点规划器选中
       agent.getTools().register({
         name: 'test_tool',
-        description: 'A test tool',
+        description: 'Generate final_output from user_input using test_tool',
         parameters: {
           value: { type: 'string', description: 'input value' }
         },
@@ -322,8 +325,25 @@ describe('Agent', () => {
       });
 
       let callCount = 0;
-      vi.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      vi.spyOn(global, 'fetch').mockImplementation(async (url, options: RequestInit | undefined) => {
         if (url?.toString().includes('/v1/chat/completions')) {
+          const body = typeof options?.body === 'string' ? JSON.parse(options.body) : {};
+          const isStream = body.stream === true;
+
+          if (!isStream) {
+            return {
+              ok: true,
+              json: () => Promise.resolve({
+                id: 'chatcmpl-test',
+                object: 'chat.completion',
+                created: Date.now(),
+                model: 'test-model',
+                choices: [{ index: 0, message: { role: 'assistant', content: 'Test response' }, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+              })
+            } as Response;
+          }
+
           callCount++;
           const encoder = new TextEncoder();
           const sseLines = callCount === 1
@@ -366,6 +386,8 @@ describe('Agent', () => {
       const endEvent = events.find((e) => e.type === 'stream_end');
       expect(endEvent).toBeDefined();
       expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
+      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('Done');
+      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('friendly');
     });
   });
 });

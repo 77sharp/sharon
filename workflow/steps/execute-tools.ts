@@ -6,6 +6,7 @@
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { ToolModule, SkillModule, SessionModule } from '../../src/core/module-registry.js';
 import { createToolResultMessage } from '../../src/core/session-manager.js';
+import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
 
 /**
  * 解析文本格式的工具调用
@@ -92,6 +93,19 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
       onToolResult?.(tc.function.name, result.success ? result.data : { error: result.error });
       const toolMsg = createToolResultMessage(tc.id, resultStr);
       sessionManager.addMessage(toolMsg);
+
+      // 单锚点模式：生成 tool_result 数据实体
+      if (ctx.anchorContext) {
+        const toolResultEntity = createDataEntity({
+          id: tc.id,
+          type: 'tool_result',
+          content: result.success ? result.data : { error: result.error, retryable: result.retryable },
+          provenance: { anchorId: ctx.anchorContext.anchor.id, tool: tc.function.name },
+          dependencies: [],
+          summary: `Tool result for ${tc.function.name}: ${result.success ? 'success' : 'failure'}`,
+        });
+        ctx.anchorContext.addEntity(toolResultEntity);
+      }
     }
     // 清除已处理的结构化调用
     delete ctx.metadata.toolCalls;
@@ -129,6 +143,19 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
       onToolResult?.(tc.name, result.success ? result.data : { error: result.error });
       const toolMsg = createToolResultMessage(textToolId, resultStr);
       sessionManager.addMessage(toolMsg);
+
+      // 单锚点模式：生成 tool_result 数据实体
+      if (ctx.anchorContext) {
+        const toolResultEntity = createDataEntity({
+          id: textToolId,
+          type: 'tool_result',
+          content: result.success ? result.data : { error: result.error },
+          provenance: { anchorId: ctx.anchorContext.anchor.id, tool: tc.name },
+          dependencies: [],
+          summary: `Tool result for ${tc.name}: ${result.success ? 'success' : 'failure'}`,
+        });
+        ctx.anchorContext.addEntity(toolResultEntity);
+      }
     }
     ctx.hasToolCalls = true;
   }
@@ -166,10 +193,36 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
         onToolResult?.(`skill:${sc.name}`, result.success ? resultStr : { error: result.error || 'Unknown skill error' });
         const skillMsg = createToolResultMessage(skillId, resultStr);
         sessionManager.addMessage(skillMsg);
+
+        // 单锚点模式：生成 tool_result 数据实体
+        if (ctx.anchorContext) {
+          const skillResultEntity = createDataEntity({
+            id: skillId,
+            type: 'tool_result',
+            content: result.success ? resultStr : { error: result.error || 'Unknown skill error' },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `skill:${sc.name}` },
+            dependencies: [],
+            summary: `Skill result for ${sc.name}: ${result.success ? 'success' : 'failure'}`,
+          });
+          ctx.anchorContext.addEntity(skillResultEntity);
+        }
       } catch (error) {
         const errStr = error instanceof Error ? error.message : String(error);
         const skillMsg = createToolResultMessage(skillId, JSON.stringify({ error: errStr }));
         sessionManager.addMessage(skillMsg);
+
+        // 单锚点模式：记录失败的 skill 结果为 tool_result 实体
+        if (ctx.anchorContext) {
+          const skillResultEntity = createDataEntity({
+            id: skillId,
+            type: 'tool_result',
+            content: { error: errStr },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `skill:${sc.name}` },
+            dependencies: [],
+            summary: `Skill result for ${sc.name}: failure`,
+          });
+          ctx.anchorContext.addEntity(skillResultEntity);
+        }
       }
     }
     ctx.hasToolCalls = true;

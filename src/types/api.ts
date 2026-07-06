@@ -288,7 +288,16 @@ export interface ModelListResponse {
 export interface ServerStatus {
   /** 服务器是否正在运行 */
   running: boolean;
-  
+
   /** 当前加载的模型名称 */
   model: string;
+
+  /** llama.cpp 服务是否准备就绪 */
+  ready?: boolean;
+
+  /** llama.cpp 服务监听主机 */
+  llamaHost?: string;
+
+  /** llama.cpp 服务监听端口 */
+  llamaPort?: number;
 }

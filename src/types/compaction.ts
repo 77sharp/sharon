@@ -71,10 +71,10 @@ export interface CompactionConfig {
 
 /**
  * 默认压缩配置
- * 适用于 8K 上下文窗口的模型
+ * 适用于 16K 上下文窗口的模型
  */
 export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
-  contextWindowSize: 8192,
+  contextWindowSize: 16384,
   autoCompactBufferTokens: 1500,
   warningBufferTokens: 2000,
   microCompactTTLMinutes: 5,

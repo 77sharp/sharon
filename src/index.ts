@@ -46,8 +46,17 @@ export { PromptBuilder, buildSystemPrompt } from './core/prompt-builder.js';
 /** 对话压缩管理器 - 长对话上下文压缩 */
 export { CompactionManager } from './core/compaction.js';
 
-/** AI Agent 核心 - 整合所有功能的主类 */
+/** AI Agent 核心 - 整合所有功能的主类（现为 WorkflowEngine 的薄门面） */
 export { Agent } from './core/agent.js';
+
+/** 顶层工作流引擎 - 从启动起统筹整个工作流的编排者 */
+export { WorkflowEngine } from './core/workflow-engine.js';
+
+/** 通用能力模块 */
+export { LlmModule } from './core/modules/llm-module.js';
+export type { LlmRequest, LlmChunk } from './core/modules/llm-module.js';
+export { EntityModule } from './core/modules/entity-module.js';
+export { ContextBuilderModule, entityToMessage } from './core/modules/context-builder-module.js';
 
 /** 终端用户界面 - 命令行交互界面 */
 export { SharonTUI } from './ui/tui.js';
@@ -74,8 +83,8 @@ export {
 
 // ====== 工作流导出 ======
 
-/** 工作流引擎 - 管理工作流的加载和执行 */
-export { WorkflowEngine } from '../workflow/index.js';
+/** 步骤执行器 - 推进单个工作流（如 anchorInnerLoop）的步骤循环器 */
+export { StepExecutor } from '../workflow/index.js';
 
 /** 工作流类型定义 */
 export type {
@@ -86,8 +95,8 @@ export type {
   WorkflowEngineConfig
 } from '../workflow/types.js';
 
-/** 默认对话循环工作流 */
-export { chatLoopWorkflow } from '../workflow/workflows/chat-loop.js';
+/** 单锚点内部对话循环工作流 */
+export { anchorInnerLoop } from '../workflow/workflows/anchor-inner-loop.js';
 
 // ====== 工具导出 ======
 

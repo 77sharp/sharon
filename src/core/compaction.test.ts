@@ -174,13 +174,13 @@ describe('threshold calculations', () => {
   /** 验证自动压缩阈值 = 上下文窗口 - 缓冲区 */
   it('should calculate auto-compact threshold', () => {
     const threshold = getAutoCompactThreshold(DEFAULT_COMPACTION_CONFIG);
-    expect(threshold).toBe(8192 - 1500);
+    expect(threshold).toBe(16384 - 1500);
   });
 
   /** 验证警告阈值 = 上下文窗口 - 警告缓冲区 */
   it('should calculate warning threshold', () => {
     const threshold = getWarningThreshold(DEFAULT_COMPACTION_CONFIG);
-    expect(threshold).toBe(8192 - 2000);
+    expect(threshold).toBe(16384 - 2000);
   });
 });
 
@@ -338,7 +338,7 @@ describe('CompactionManager', () => {
   it('should create with default config', () => {
     const manager = new CompactionManager();
     const config = manager.getConfig();
-    expect(config.contextWindowSize).toBe(8192);
+    expect(config.contextWindowSize).toBe(16384);
     expect(config.enabled).toBe(true);
   });
 

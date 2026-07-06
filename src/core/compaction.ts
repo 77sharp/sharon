@@ -563,7 +563,7 @@ export async function fullCompactMessages(
  * 
  * @example
  * ```typescript
- * const manager = new CompactionManager({ contextWindowSize: 8192 });
+ * const manager = new CompactionManager({ contextWindowSize: 16384 });
  * manager.onEvent(event => console.log(event.type, event.data));
  * 
  * if (manager.shouldAutoCompact(messages)) {

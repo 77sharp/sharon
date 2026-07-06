@@ -6,6 +6,7 @@
 
 import type { Message } from '../src/types/api.js';
 import type { SessionMessage } from '../src/types/agent.js';
+import type { AnchorContext, EntityRepository, Snapshot } from '../src/core/anchor/types.js';
 
 /**
  * 步骤执行结果联合类型
@@ -15,7 +16,8 @@ export type StepResult =
   | { action: 'continue'; data?: Record<string, unknown> }
   | { action: 'break'; data?: Record<string, unknown> }
   | { action: 'loop'; targetStep?: string; data?: Record<string, unknown> }
-  | { action: 'skip'; reason?: string };
+  | { action: 'skip'; reason?: string }
+  | { action: 'rollback'; target?: 'previous' | string; reason?: string };
 
 /**
  * 工作流上下文
@@ -48,16 +50,25 @@ export interface WorkflowContext {
   
   /** 中断信号，用于取消正在执行的步骤 */
   abortSignal: AbortSignal | undefined;
-  
+
   /**
    * 获取模块实例的方法
    * 工作流步骤通过此方法访问已注册的功能模块
    * @param name - 模块名称（如 'api', 'tools', 'session', 'memory' 等）
    */
   getModule: <T>(name: string) => T | undefined;
-  
+
   /** 自定义元数据，供步骤间传递额外数据 */
   metadata: Record<string, unknown>;
+
+  /** 当前锚点上下文，单锚点子工作流使用 */
+  anchorContext?: AnchorContext;
+
+  /** 快照列表，用于 rollback 恢复状态 */
+  snapshots: Snapshot[];
+
+  /** 实体仓库，rollback 时用于恢复数据实体 */
+  entityRepository?: EntityRepository;
 }
 
 /**

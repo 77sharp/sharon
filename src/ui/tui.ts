@@ -74,7 +74,7 @@ export class SharonTUI {
     const width = getTermWidth();
     const border = theme.border('═'.repeat(Math.min(width, 40)));
     this.writeln(theme.header(`╔${border}╗`));
-    this.writeln(theme.header('║       Sharon - AI Assistant           ║'));
+    this.writeln(theme.header('║    欢迎进入sharon本地模型执行框架    ║'));
     this.writeln(theme.header(`╚${border}╝`));
     this.writeln();
   }

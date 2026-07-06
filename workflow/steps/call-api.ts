@@ -4,6 +4,7 @@
  */
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { ApiModule, SessionModule } from '../../src/core/module-registry.js';
+import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
 
 export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
   const api = ctx.getModule<ApiModule>('api');
@@ -99,6 +100,21 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');
       const assistantMsg = createAssistantMessage(fullContent, parsedToolCalls);
       session.getManager().addMessage(assistantMsg);
+
+      // 单锚点模式：记录助手工具调用意图为中间实体
+      if (ctx.anchorContext) {
+        const toolCallEntity = createDataEntity({
+          type: 'intermediate_data',
+          content: {
+            role: 'assistant',
+            content: fullContent,
+            toolCalls: ctx.metadata.toolCalls,
+          },
+          provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+          summary: `Assistant tool call: ${parsedToolCalls.map(tc => tc.name).join(', ')}`,
+        });
+        ctx.anchorContext.addEntity(toolCallEntity);
+      }
     } else {
       ctx.hasToolCalls = false;
       ctx.finalResponse = fullContent;
@@ -107,6 +123,17 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');
       const assistantMsg = createAssistantMessage(fullContent);
       session.getManager().addMessage(assistantMsg);
+
+      // 单锚点模式：将最终回复保存为 draft_output 输出实体
+      if (ctx.anchorContext) {
+        const draftOutput = createDataEntity({
+          type: 'draft_output',
+          content: fullContent,
+          provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+          summary: `Draft output: ${fullContent.slice(0, 100)}`,
+        });
+        ctx.anchorContext.setOutput(draftOutput);
+      }
     }
 
   } else {
@@ -151,6 +178,21 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
         })
       );
       session.getManager().addMessage(assistantMsg);
+
+      // 单锚点模式：记录助手工具调用意图为中间实体
+      if (ctx.anchorContext) {
+        const toolCallEntity = createDataEntity({
+          type: 'intermediate_data',
+          content: {
+            role: 'assistant',
+            content: message.content || '',
+            toolCalls: message.toolCalls,
+          },
+          provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+          summary: `Assistant tool call: ${message.toolCalls.map(tc => tc.function.name).join(', ')}`,
+        });
+        ctx.anchorContext.addEntity(toolCallEntity);
+      }
     } else {
       ctx.hasToolCalls = false;
       ctx.finalResponse = message.content || '';
@@ -160,6 +202,17 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
       const { createAssistantMessage } = await import('../../src/core/session-manager.js');
       const assistantMsg = createAssistantMessage(ctx.finalResponse);
       session.getManager().addMessage(assistantMsg);
+
+      // 单锚点模式：将最终回复保存为 draft_output 输出实体
+      if (ctx.anchorContext) {
+        const draftOutput = createDataEntity({
+          type: 'draft_output',
+          content: ctx.finalResponse,
+          provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+          summary: `Draft output: ${ctx.finalResponse.slice(0, 100)}`,
+        });
+        ctx.anchorContext.setOutput(draftOutput);
+      }
     }
   }
 

@@ -14,7 +14,7 @@
  * - SHARON_API_URL: API 服务器地址（默认: http://127.0.0.1:7080）
  * - SHARON_MODEL: 默认使用的模型名称（默认: 自动从服务器获取）
  * - SHARON_COMPACTION_ENABLED: 是否启用对话压缩（默认: true）
- * - SHARON_CONTEXT_WINDOW: 上下文窗口大小（token 数，默认: 8192）
+ * - SHARON_CONTEXT_WINDOW: 上下文窗口大小（token 数，默认: 16384）
  * - SHARON_MEMORY_ENABLED: 是否启用记忆系统（默认: true）
  * - SHARON_MEMORY_DIR: 记忆存储目录
  * - SHARON_WORKSPACE_DIR: 工作空间目录
@@ -24,6 +24,7 @@
  */
 
 import { Agent } from './core/agent.js';
+import { WorkflowEngine } from './core/workflow-engine.js';
 import { SharonTUI } from './ui/tui.js';
 
 /**
@@ -49,7 +50,8 @@ import { SharonTUI } from './ui/tui.js';
  * - 以非零退出码终止进程，便于脚本检测错误
  */
 async function main(): Promise<void> {
-  const agent = new Agent({
+  // 顶层编排者：WorkflowEngine（从启动即统筹整个工作流）
+  const engine = new WorkflowEngine({
     apiUrl: process.env.SHARON_API_URL || 'http://127.0.0.1:7080',
     defaultModel: process.env.SHARON_MODEL || '',
     memoryDir: process.env.SHARON_MEMORY_DIR,
@@ -62,9 +64,11 @@ async function main(): Promise<void> {
     toolMaxRetries: process.env.SHARON_TOOL_MAX_RETRIES ? parseInt(process.env.SHARON_TOOL_MAX_RETRIES, 10) : 0
   });
 
-  // 初始化所有模块（工具、记忆、规划、压缩、技能等通过 ModuleRegistry 自动注册）
-  await agent.initialize();
+  // 初始化所有模块（工具、记忆、规划、压缩、技能、LLM、实体等通过 ModuleRegistry 自动注册）
+  await engine.initialize();
 
+  // Agent 作为薄门面供 TUI 兼容使用
+  const agent = new Agent(engine);
   const tui = new SharonTUI(agent);
 
   try {
