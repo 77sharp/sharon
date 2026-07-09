@@ -1,0 +1,244 @@
+/**
+ * 锚点有限状态机：情景状态锚点分析器（理念 9）
+ *
+ * 独立分析器，负责分析情景状态锚点中对应的数据实体对象：
+ * - analyzeAnchor: 从 Anchor 的 inputEntities/outputEntity 构建数据实体
+ * - analyzeStartAnchor: 从仓库获取起始锚点 0a 的已有实体
+ * - predictGoalAnchor: 基于关键词预测目标锚点 0b 的实体需求，
+ *   关键词匹配失败时用 LLM 补充预测（理念 7：LLM 作为通用工具模块）
+ *
+ * @module core/anchor/anchor-analyzer
+ */
+
+import { randomUUID } from 'node:crypto';
+import type { Anchor, DataEntity, DataEntityType, EntityRepository } from './types.js';
+
+/** 目标关键词映射表 */
+const GOAL_KEYWORD_MAP: Array<{
+  keywords: string[];
+  type: DataEntityType;
+  subtype?: string;
+  summary: string;
+}> = [
+  { keywords: ['大纲', 'outline'], type: 'document', subtype: 'outline', summary: 'Goal: outline document' },
+  { keywords: ['总结', 'summary', 'summarize', '归纳'], type: 'document', subtype: 'summary', summary: 'Goal: summary document' },
+  { keywords: ['翻译', 'translate', 'translation', '译文'], type: 'document', subtype: 'translation', summary: 'Goal: translation document' },
+];
+
+/** 目标预测 LLM 接口（理念 7：LLM 作为通用工具模块） */
+export interface GoalPredictionLLM {
+  /**
+   * LLM 推断任务目标实体类型
+   * @param input 用户输入
+   * @returns 目标实体类型和描述，null 表示无法推断
+   */
+  predictGoalEntity(input: string): Promise<{ type: string; summary: string } | null>;
+}
+
+/** 检测输入中是否包含文件路径（带扩展名） */
+function containsFilePath(input: string): boolean {
+  const pattern = /(?:[~.]\/|[a-zA-Z]:\\|\/|[a-zA-Z0-9_./\\-]+)+\.([a-zA-Z0-9]+)/;
+  return pattern.test(input);
+}
+
+/**
+ * 情景状态锚点分析器（理念 9）
+ *
+ * 分析情景状态锚点对应的数据实体对象，为规划器与引擎提供
+ * 起始/目标锚点的实体视图。基于规则与关键词匹配，关键词匹配
+ * 失败时用 LLM 补充预测目标实体类型（理念 7）。
+ */
+export class AnchorAnalyzer {
+  private goalLLM?: GoalPredictionLLM;
+
+  constructor(goalLLM?: GoalPredictionLLM) {
+    this.goalLLM = goalLLM;
+  }
+  /**
+   * 分析锚点对应的数据实体
+   * 从 anchor.inputEntities 和 anchor.outputEntity 构建 DataEntity 列表
+   *
+   * @param anchor - 待分析的锚点定义
+   * @returns 输入实体列表与输出实体列表
+   */
+  analyzeAnchor(anchor: Anchor): { inputEntities: DataEntity[]; outputEntities: DataEntity[] } {
+    const now = Date.now();
+
+    const inputEntities: DataEntity[] = anchor.inputEntities.map((req, idx) => ({
+      id: `anchor_input_${anchor.id}_${idx}_${randomUUID().slice(0, 8)}`,
+      type: req.type,
+      content: '',
+      provenance: { anchorId: anchor.id, llm: false },
+      verified: false,
+      dependencies: [],
+      createdAt: now,
+      summary: req.description,
+    }));
+
+    const outputEntities: DataEntity[] = [
+      {
+        id: `anchor_output_${anchor.id}_${randomUUID().slice(0, 8)}`,
+        type: anchor.outputEntity.type,
+        content: '',
+        provenance: { anchorId: anchor.id, llm: false },
+        verified: false,
+        dependencies: [],
+        createdAt: now,
+        summary: anchor.outputEntity.description,
+      },
+    ];
+
+    return { inputEntities, outputEntities };
+  }
+
+  /**
+   * 分析起始锚点 0a 的实体
+   * 从 repository 中获取已有的实体（user_input, system_stance, user_profile,
+   * file, document 等），这些构成起始锚点的数据实体。
+   * 若仓库中尚无 user_input 实体，则根据用户输入创建一个（不写入仓库）。
+   *
+   * @param userInput - 当前用户输入文本
+   * @param repository - 实体仓库
+   * @returns 起始锚点持有的数据实体
+   */
+  analyzeStartAnchor(userInput: string, repository: EntityRepository): DataEntity[] {
+    const entities = repository.getAll();
+    const now = Date.now();
+
+    // 仓库为空：至少返回 user_input 和 system_stance 类型的实体
+    if (entities.length === 0) {
+      return [
+        {
+          id: `start_user_input_${randomUUID().slice(0, 8)}`,
+          type: 'user_input',
+          content: userInput,
+          provenance: { anchorId: 'start-anchor', llm: false },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: `User input: ${userInput.slice(0, 100)}`,
+        },
+        {
+          id: `start_system_stance_${randomUUID().slice(0, 8)}`,
+          type: 'system_stance',
+          content: { tone: 'friendly' },
+          provenance: { anchorId: 'start-anchor', llm: false },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: 'System stance for start anchor',
+        },
+      ];
+    }
+
+    // 仓库非空但无 user_input：创建一个但不写入仓库
+    const hasUserInput = entities.some((e) => e.type === 'user_input');
+    if (!hasUserInput) {
+      return [
+        ...entities,
+        {
+          id: `start_user_input_${randomUUID().slice(0, 8)}`,
+          type: 'user_input',
+          content: userInput,
+          provenance: { anchorId: 'start-anchor', llm: false },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: `User input: ${userInput.slice(0, 100)}`,
+        },
+      ];
+    }
+
+    return entities;
+  }
+
+  /**
+   * 预测目标锚点 0b 的实体
+   * 基于用户输入推断目标场景的实体需求：
+   * - 始终预测 draft_output 回复文本实体
+   * - 包含任务关键词（大纲/总结/翻译等）→ 额外预测对应目标文档实体
+   * - 包含文件路径但无任务关键词 → 预测 document 实体
+   * - 以上均未命中且有 LLM → 用 LLM 推断目标实体类型（理念 7 增强）
+   * - 以上均未命中且无 LLM → 仅预测 draft_output
+   *
+   * @param userInput - 用户输入文本
+   * @param startEntities - 起始锚点的实体列表（预留参数，当前基于规则预测不依赖起始实体）
+   * @returns 目标锚点预测的实体列表
+   */
+  async predictGoalAnchor(userInput: string, startEntities: DataEntity[]): Promise<DataEntity[]> {
+    void startEntities; // 预留参数，当前基于规则预测不依赖起始实体
+    const now = Date.now();
+    const goalEntities: DataEntity[] = [];
+    const lowered = userInput.toLowerCase();
+    const hasFilePath = containsFilePath(userInput);
+
+    // 始终预测 draft_output 回复文本实体
+    goalEntities.push({
+      id: `goal_draft_output_${randomUUID().slice(0, 8)}`,
+      type: 'draft_output',
+      content: 'Predicted reply text for the user',
+      provenance: { anchorId: 'anchor-analyzer', llm: true },
+      verified: false,
+      dependencies: [],
+      createdAt: now,
+      summary: 'Goal: draft_output reply text',
+    });
+
+    // 匹配任务关键词，预测对应目标文档实体
+    let matchedGoal: DataEntity | undefined;
+    for (const goal of GOAL_KEYWORD_MAP) {
+      if (goal.keywords.some((kw) => lowered.includes(kw.toLowerCase()))) {
+        matchedGoal = {
+          id: `goal_${goal.subtype ?? goal.type}_${randomUUID().slice(0, 8)}`,
+          type: goal.type,
+          content: goal.summary,
+          provenance: { anchorId: 'anchor-analyzer', llm: true },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: goal.summary,
+        };
+        break;
+      }
+    }
+
+    if (matchedGoal) {
+      goalEntities.push(matchedGoal);
+    } else if (hasFilePath) {
+      // 包含文件路径但无任务关键词 → 预测 document 实体
+      goalEntities.push({
+        id: `goal_document_${randomUUID().slice(0, 8)}`,
+        type: 'document',
+        content: 'Goal: output document for file-based task',
+        provenance: { anchorId: 'anchor-analyzer', llm: true },
+        verified: false,
+        dependencies: [],
+        createdAt: now,
+        summary: 'Goal: document output',
+      });
+    } else if (this.goalLLM) {
+      // 关键词和文件路径均未命中 → 用 LLM 推断目标实体类型
+      try {
+        const llmGoal = await this.goalLLM.predictGoalEntity(userInput);
+        if (llmGoal) {
+          goalEntities.push({
+            id: `goal_llm_${randomUUID().slice(0, 8)}`,
+            type: llmGoal.type as DataEntityType,
+            content: llmGoal.summary,
+            provenance: { anchorId: 'anchor-analyzer', llm: true },
+            verified: false,
+            dependencies: [],
+            createdAt: now,
+            summary: llmGoal.summary,
+          });
+        }
+      } catch {
+        // LLM 失败时不阻断，仅返回 draft_output
+      }
+    }
+
+    return goalEntities;
+  }
+}
+
+export default AnchorAnalyzer;

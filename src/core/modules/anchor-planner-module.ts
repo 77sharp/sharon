@@ -1,38 +1,98 @@
 /**
- * 锚点规划模块（理念 1、3）
+ * 锚点规划模块（理念 1、3、11、12、13）
  *
- * 包装 AnchorPlanner，产出 EFSMDefinition（anchors + transitions + start + goal）。
- * 递归二分由底层 AnchorPlanner 完成；本模块负责组装状态机：
+ * 包装双规划器（RoutePlanner + AnchorRoutePlanner），产出 EFSMDefinition（anchors + transitions + start + goal）。
+ * 递归二分由本模块协调：RoutePlanner 判断直达，AnchorRoutePlanner 在不直达时寻找重要中间锚点，
+ * 两者结合实现递归二分规划。组装状态机：
  * - 主路径 transition 串联相邻锚点，guard 检查源锚点已产出 output
  * - goal 检查终端锚点已产出 output
  * - 候选绕行 transition 由 P6 replan 注入（driveEFSM 已支持多 transition 选优）
  *
  * 规划 LLM 调用走 LlmModule（理念 7：LLM 作为通用工具模块）。
+ * 重要性评分由 ImportanceScorer 提供（理念 3、13）。
  *
  * @module core/modules/anchor-planner-module
  */
 
 import { randomUUID } from 'node:crypto';
 import type { IModule, ModuleContext } from '../module-registry.js';
-import { AnchorPlanner, type PlanningLLM, type ToolRegistryLike, type ToolDescription } from '../anchor/anchor-planner.js';
+import type {
+  PlanningLLM,
+  ToolRegistryLike,
+  ToolDescription,
+} from '../anchor/anchor-planner.js';
+import { RoutePlanner } from '../anchor/route-planner.js';
+import { AnchorRoutePlanner } from '../anchor/anchor-route-planner.js';
+import { ImportanceScorer } from '../anchor/importance-scorer.js';
 import type {
   Anchor,
   DataEntity,
   EFSMDefinition,
+  EntityRequirement,
   GoalCondition,
   GuardCondition,
   Transition,
 } from '../anchor/types.js';
 import type { LlmModule } from './llm-module.js';
 import type { ToolRegistrarModule, ToolCapability } from './tool-registrar-module.js';
+import { createPlaceholderTransitionAction } from '../../../workflow/workflows/transition-action.js';
+
+/** 规划上下文：在一次 plan 调用内复用的规划器与工具集合 */
+interface PlanningContext {
+  routePlanner: RoutePlanner;
+  anchorRoutePlanner: AnchorRoutePlanner;
+  importanceScorer: ImportanceScorer;
+  tools: ToolDescription[];
+  /** LLM 适配器（用于中间锚点判断 + 工具选择） */
+  llm: PlanningLLM;
+}
+
+/** 锚点条目：每个锚点及其对应的可用工具列表（P0 修复：让 availableTools 不再为空） */
+export interface AnchorEntry {
+  anchor: Anchor;
+  tools: string[];
+}
+
+/** 规划步骤事件数据（用于 Dashboard 可视化递归二分过程） */
+export interface PlanningStepData {
+  /** 递归深度 */
+  depth: number;
+  /** 起始实体 */
+  start: { type: string; summary: string };
+  /** 目标实体 */
+  goal: { type: string; summary: string };
+  /** RoutePlanner 结果 */
+  route: { direct: boolean; matchedTools: string[] };
+  /** LLM 建议的中间锚点（null 表示 LLM 判断不需要中间锚点） */
+  middleSuggestion: { type: string; summary: string; tools: string[] } | null;
+  /** 最终决策 */
+  decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle';
+}
+
+/** 规划步骤回调类型 */
+export type PlanningStepCallback = (step: PlanningStepData) => void;
 
 /**
  * 锚点规划模块
+ *
+ * 使用双规划器架构（理念 11、12）：
+ * - RoutePlanner：判断 start→goal 是否可直达
+ * - AnchorRoutePlanner：不直达时寻找最重要的中间情景锚点
+ * - ImportanceScorer：为候选中间实体评分
  */
 export class AnchorPlannerModule implements IModule {
   readonly name = 'anchor-planner';
 
   private ctx: ModuleContext | null = null;
+
+  /** 最大递归深度，默认 5 */
+  private readonly maxDepth = 5;
+
+  /** 中间锚点重要性阈值，默认 0.4 */
+  private readonly importanceThreshold = 0.4;
+
+  /** 规划步骤回调（Dashboard 可视化递归二分过程） */
+  private planningStepCallback: PlanningStepCallback | null = null;
 
   async initialize(ctx: ModuleContext): Promise<void> {
     // 存上下文，plan 时惰性解析模块（避免初始化顺序耦合）
@@ -40,20 +100,51 @@ export class AnchorPlannerModule implements IModule {
   }
 
   /**
-   * 规划从 start 到 goal 的 EFSM
+   * 设置规划步骤回调（在 plan() 调用前设置）
+   * 每次 planRecursive 决策时回调，用于 Dashboard 可视化递归二分树。
    */
-  async plan(start: DataEntity, goal: DataEntity): Promise<EFSMDefinition> {
-    const planner = new AnchorPlanner(this.buildToolRegistry(), this.createPlanningLLM());
-    const anchors = await planner.plan(start, goal);
-    return this.assembleEFSM(anchors, goal);
+  setPlanningStepCallback(cb: PlanningStepCallback): void {
+    this.planningStepCallback = cb;
+  }
+
+  /** 发射规划步骤事件 */
+  private emitPlanningStep(step: PlanningStepData): void {
+    if (this.planningStepCallback) {
+      try { this.planningStepCallback(step); } catch { /* ignore callback errors */ }
+    }
+  }
+
+  /**
+   * 规划从 start 到 goal 的 EFSM
+   *
+   * 创建双规划器并驱动递归二分规划，最后组装 EFSMDefinition。
+   *
+   * @param start 起始数据实体
+   * @param goal 目标数据实体
+   * @param failureReason 可选的失败原因（replan 时传入），注入到规划 LLM prompt 中，
+   *                      使 LLM 能感知上次失败的原因并尝试不同的方法
+   */
+  async plan(start: DataEntity, goal: DataEntity, failureReason?: string): Promise<EFSMDefinition> {
+    const pc = this.buildPlanningContext(failureReason);
+    const anchorEntries = await this.planRecursive(start, goal, 0, pc);
+    return this.assembleEFSM(anchorEntries, goal);
   }
 
   /**
    * 备用子路径再规划（理念 6）
    * 从失败锚点的输入/输出需求重建 start/goal 实体，重新规划一条子 EFSM。
    * driveEFSM 将其 splice 进主 EFSM 替换失败锚点，沿备用路径继续。
+   *
+   * @param failed 失败的锚点
+   * @param _exclude 已失败的锚点 ID 列表（避免重复规划）
+   * @param failureReason 失败原因（如状态验证失败的具体错误），注入到规划 LLM prompt 中，
+   *                     使 LLM 能感知上次失败的原因并尝试不同的方法
    */
-  async replan(failed: Anchor, _exclude: string[]): Promise<EFSMDefinition> {
+  async replan(
+    failed: Anchor,
+    _exclude: string[],
+    failureReason?: string,
+  ): Promise<EFSMDefinition> {
     const startReq = failed.inputEntities[0];
     const goalReq = failed.outputEntity;
     if (!startReq || !goalReq) {
@@ -79,7 +170,201 @@ export class AnchorPlannerModule implements IModule {
       createdAt: Date.now(),
       summary: goalReq.description,
     };
-    return this.plan(startEntity, goalEntity);
+    return this.plan(startEntity, goalEntity, failureReason);
+  }
+
+  /**
+   * 递归二分规划（双规划器驱动）
+   *
+   * 流程：
+   * 1. RoutePlanner 检查 start→goal 是否可直达
+   * 2. 直达 → 构建单锚点（使用匹配到的真实工具）
+   * 3. 不直达 → AnchorRoutePlanner 寻找最重要中间锚点
+   * 4. 找到中间锚点 → 递归规划 start→middle 与 middle→goal，拼接结果
+   * 5. 未找到中间锚点 → 回退到内禀能力单锚点
+   *
+   * @param start 起始数据实体
+   * @param goal 目标数据实体
+   * @param depth 当前递归深度
+   * @param pc 规划上下文（复用规划器与工具集合）
+   * @returns 规划出的锚点链
+   */
+  private async planRecursive(
+    start: DataEntity,
+    goal: DataEntity,
+    depth: number,
+    pc: PlanningContext,
+  ): Promise<AnchorEntry[]> {
+    const entityInfo = (e: DataEntity) => ({ type: e.type, summary: e.summary || '' });
+    const routeInfo = (r: { direct: boolean; matchedTools: ToolDescription[] }) => ({
+      direct: r.direct,
+      matchedTools: r.matchedTools.map((t) => t.name),
+    });
+    const middleInfo = (m: { middleEntity: DataEntity } | null) =>
+      m ? { type: m.middleEntity.type, summary: m.middleEntity.summary || '', tools: [] } : null;
+
+    // 鲁棒性兜底：超过最大深度时回退（不抛错），
+    // 避免 LLM 决策导致无限递归时整个任务崩溃。
+    // 理念 1/3：保证任务总能落地到某个执行路径。
+    if (depth > this.maxDepth) {
+      this.emitPlanningStep({
+        depth, start: entityInfo(start), goal: entityInfo(goal),
+        route: { direct: false, matchedTools: [] },
+        middleSuggestion: null, decision: 'max_depth',
+      });
+      // 优先通过 LLM 选择工具（理念 7），失败时回退到内禀能力
+      const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
+      if (llmTools.length > 0) {
+        return [
+          {
+            anchor: this.buildAnchorWithTools(start, goal, llmTools),
+            tools: llmTools,
+          },
+        ];
+      }
+      const intrinsicToolNames = pc.tools
+        .filter((t) => t.kind === 'intrinsic')
+        .map((t) => t.name);
+      if (intrinsicToolNames.length === 0) {
+        throw new Error(
+          `Anchor planning exceeded maximum recursion depth (${this.maxDepth}) and no intrinsic fallback available`,
+        );
+      }
+      return [
+        {
+          anchor: this.buildAnchorWithTools(start, goal, intrinsicToolNames),
+          tools: intrinsicToolNames,
+        },
+      ];
+    }
+
+    // 1. RoutePlanner 分析路径可达性（理念 11：提供工具匹配信息，不决定是否需要中间锚点）
+    const route = await pc.routePlanner.planRouteWithLLM([start], [goal], pc.tools);
+
+    // 2. AnchorRoutePlanner 始终调用 LLM 判断是否需要中间锚点（理念 12）
+    //    文档："路线锚点规划器：从可实现路径里面找到拥有重要的实体变化以及中间实体出现的
+    //    一个中间情景锚点，或者判断出不需要新增锚点。"
+    //    注意：即使 RoutePlanner 判定直达，LLM 仍可能发现需要中间锚点（如需要搜索→整理→输出）
+    const middle = await pc.anchorRoutePlanner.findMiddleAnchor(
+      start,
+      goal,
+      pc.tools,
+      pc.importanceScorer,
+    );
+
+    // 3. LLM 建议了中间锚点 → 递归二分
+    if (middle) {
+      // 鲁棒性：避免 middle 与 start/goal 相同导致的无限递归
+      const isSameAsStart = middle.middleEntity.type === start.type
+        && (middle.middleEntity.summary || '') === (start.summary || '');
+      const isSameAsGoal = middle.middleEntity.type === goal.type
+        && (middle.middleEntity.summary || '') === (goal.summary || '');
+      if (isSameAsStart || isSameAsGoal) {
+        // middle 无效，发射事件后跳到 fallback
+        this.emitPlanningStep({
+          depth, start: entityInfo(start), goal: entityInfo(goal),
+          route: routeInfo(route), middleSuggestion: middleInfo(middle),
+          decision: 'invalid_middle',
+        });
+      } else {
+        // 发射递归事件
+        this.emitPlanningStep({
+          depth, start: entityInfo(start), goal: entityInfo(goal),
+          route: routeInfo(route), middleSuggestion: middleInfo(middle),
+          decision: 'recurse',
+        });
+        try {
+          const left = await this.planRecursive(start, middle.middleEntity, depth + 1, pc);
+          const right = await this.planRecursive(middle.middleEntity, goal, depth + 1, pc);
+          return [...left, ...right];
+        } catch {
+          // 递归内部抛错时降级
+        }
+      }
+    } else {
+      // LLM 判断不需要中间锚点
+      this.emitPlanningStep({
+        depth, start: entityInfo(start), goal: entityInfo(goal),
+        route: routeInfo(route), middleSuggestion: null,
+        decision: route.direct && route.matchedTools.length > 0 ? 'direct' : 'fallback',
+      });
+    }
+
+    // 4. LLM 判断不需要中间锚点 → 通过 LLM 选择工具（首选，理念 7：LLM 作为通用工具模块）
+    //    解决工具 produces 声明不精确导致 RoutePlanner 匹配到错误工具的问题：
+    //    RoutePlanner 基于结构化/文本匹配，可能匹配到不相关的工具（如 read_file 用于搜索任务）。
+    //    LLM 能理解任务语义，选择正确的工具（如 web_search 用于搜索、execute_shell_command 用于下载）。
+    const llmSelectedTools = await pc.llm.selectTools({
+      start,
+      goal,
+      tools: pc.tools,
+    });
+    if (process.env.SHARON_DEBUG_TOOLS) {
+      process.stderr.write(`[debug] D${depth} ${start.type}→${goal.type} selectTools=${JSON.stringify(llmSelectedTools)} route.direct=${route.direct} matchedTools=${JSON.stringify(route.matchedTools.map((t) => t.name))}\n`);
+    }
+    if (llmSelectedTools.length > 0) {
+      return [
+        {
+          anchor: this.buildAnchorWithTools(start, goal, llmSelectedTools),
+          tools: llmSelectedTools,
+        },
+      ];
+    }
+
+    // 5. LLM 选择失败 → 使用 RoutePlanner 匹配的工具（如有）
+    if (route.direct && route.matchedTools.length > 0) {
+      const matchedNames = route.matchedTools.map((t) => t.name);
+      return [
+        {
+          anchor: this.buildAnchorWithTools(start, goal, matchedNames),
+          tools: matchedNames,
+        },
+      ];
+    }
+
+    // 6. LLM 和 RoutePlanner 均无法选择工具 → 回退到内禀能力
+    const intrinsicTools = pc.tools.filter((t) => t.kind === 'intrinsic');
+    if (intrinsicTools.length === 0) {
+      // 理念 4 工具自创：让 LLM 生成完整 tool schema 并注册，成功后直接使用新工具
+      const registrar = this.ctx?.getModule<ToolRegistrarModule>('tool-registrar');
+      if (registrar) {
+        const createdToolName = await registrar.createToolFromLLM(start, goal);
+        if (createdToolName) {
+          return [
+            {
+              anchor: this.buildAnchorWithTools(start, goal, [createdToolName]),
+              tools: [createdToolName],
+            },
+          ];
+        }
+      }
+      throw new Error(
+        `No feasible path for ${this.entityLabel(start)} -> ${this.entityLabel(goal)}: no real tools match, no intrinsic fallback, and tool creation failed`,
+      );
+    }
+    const intrinsicToolNames = intrinsicTools.map((t) => t.name);
+    return [
+      {
+        anchor: this.buildAnchorWithTools(start, goal, intrinsicToolNames),
+        tools: intrinsicToolNames,
+      },
+    ];
+  }
+
+  /**
+   * 构建规划上下文（plan 时惰性创建规划器与工具集合）
+   */
+  private buildPlanningContext(failureReason?: string): PlanningContext {
+    const toolRegistry = this.buildToolRegistry();
+    const tools = toolRegistry.getAll();
+    const llm = this.createPlanningLLM(failureReason);
+    const routePlanner = new RoutePlanner(toolRegistry, llm);
+    const importanceScorer = new ImportanceScorer();
+    const anchorRoutePlanner = new AnchorRoutePlanner(
+      llm,
+      this.importanceThreshold,
+    );
+    return { routePlanner, anchorRoutePlanner, importanceScorer, tools, llm };
   }
 
   /**
@@ -94,7 +379,13 @@ export class AnchorPlannerModule implements IModule {
       const caps: ToolCapability[] = registrar.describeCapabilities();
       return {
         getAll: () =>
-          caps.map((c) => ({ name: c.name, description: c.description })),
+          caps.map((c) => ({
+            name: c.name,
+            description: c.description,
+            kind: c.kind,
+            produces: c.produces,
+            consumes: c.consumes,
+          })),
       };
     }
     // 回退：直接从 ToolModule 取（未注册 ToolRegistrarModule 时）
@@ -104,33 +395,84 @@ export class AnchorPlannerModule implements IModule {
     }>('tools');
     const mgr = tools?.getManager();
     const realTools: ToolDescription[] = mgr
-      ? mgr.getAll().map((t) => ({ name: t.name, description: t.description }))
+      ? mgr.getAll().map((t) => ({ name: t.name, description: t.description, kind: 'tool' as const }))
       : [];
     return { getAll: () => realTools };
   }
 
   /**
-   * 创建规划 LLM 适配器（通过 LlmModule）
+   * 构建失败上下文 prompt 片段（理念 6 replan 增强）
+   *
+   * 通用设计：
+   * 1. 清理内部锚点 ID（如 [anchor_xxx]）—— 对 LLM 无意义且浪费 token
+   * 2. 将清理后的失败原因清晰地呈现给 LLM
+   * 3. 通用指导 LLM 避免重复失败路径，尝试不同的方法
+   *
+   * 不硬编码特定失败模式的策略——LLM 足够智能，能根据失败原因自行判断该用什么替代方法。
+   *
+   * @param failureReason 原始失败原因
+   * @returns 注入到规划 prompt 的失败上下文片段
    */
-  private createPlanningLLM(): PlanningLLM {
+  private buildFailureContext(failureReason: string): string {
+    // 清理内部锚点 ID 和技术前缀（对 LLM 无意义）
+    const cleanedReason = failureReason
+      .replace(/\[anchor_[a-f0-9]+\]/gi, '')
+      .replace(/^状态验证失败\s*:/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    return `\n\n⚠️ NOTE: A previous attempt at this task failed with reason: ${cleanedReason}\n` +
+      `The TASK GOAL has NOT changed — you must still achieve the same end result (e.g. if the goal was to download files, you must still download files). ` +
+      `Try a DIFFERENT METHOD to avoid the same failure: use different tools, different URLs/sources, add verification steps, or decompose into smaller sub-steps. ` +
+      `Do NOT abandon the task or simplify the goal — the user still expects the original outcome.\n`;
+  }
+
+  /**
+   * 创建规划 LLM 适配器（通过 LlmModule）
+   *
+   * @param failureReason 可选的失败原因（replan 时传入），注入到规划 prompt 中，
+   *                      使 LLM 能感知上次失败的原因并尝试不同的方法
+   */
+  private createPlanningLLM(failureReason?: string): PlanningLLM {
     if (!this.ctx) throw new Error('AnchorPlannerModule not initialized');
     const llm = this.ctx.getModule<LlmModule>('llm');
     if (!llm) throw new Error('LlmModule not available');
     return {
       suggestIntermediateEntities: async ({ start, goal, tools }) => {
-        const toolDescriptions = tools
+        const realTools = tools.filter((t) => t.kind !== 'intrinsic');
+        const toolDescriptions = realTools
           .map((tool) => `- ${tool.name}: ${tool.description}`)
           .join('\n');
+
+        // 失败原因注入：replan 时携带上次失败的具体原因，引导 LLM 选择不同的方法
+        // 优化：清理内部锚点 ID + 检测失败模式 + 提供具体替代策略
+        const failureContext = failureReason
+          ? this.buildFailureContext(failureReason)
+          : '';
+
         const prompt = `You are a planning assistant. Given a start entity and a goal entity, suggest 1-3 intermediate entity types that could help transform the start into the goal.
 
 Start entity: ${start.type} (${String(start.summary || '')})
 Goal entity: ${goal.type} (${String(goal.summary || '')})
 
-Available tools:
-${toolDescriptions}
+Available tools (real tools only, exclude intrinsic):
+${toolDescriptions}${failureContext}
 
-Return ONLY a JSON array of objects with "type" and "description" fields, for example:
-[{"type":"intermediate_data","description":"structured outline"}]`;
+IMPORTANT constraints:
+- Intermediate entities MUST have a DIFFERENT type from both start (${start.type}) and goal (${goal.type}).
+- Valid entity types for intermediates: tool_result, intermediate_data, file, document, verification_report
+- Use "tool_result" for search results, API responses, fetched web pages, command outputs
+- Use "intermediate_data" for structured data, outlines, parsed content
+- Use "file" for downloaded files, created files
+- Do NOT use tool names (like web_search, web_fetch) as entity types — those go in the "tools" field
+
+For each intermediate entity, also suggest which tools should be used to produce it.
+If the task is simple dialogue that needs no tools, return an empty array [].
+${failureContext ? 'IMPORTANT: Since a previous attempt FAILED, this task clearly requires tool calls — do NOT return an empty array. You must suggest intermediate entities that use tools to achieve the goal.' : ''}
+
+Return ONLY a JSON array of objects with "type", "description", and optional "tools" fields, for example:
+[{"type":"tool_result","description":"web search results for Haaland images","tools":["web_search"]}]
+[{"type":"file","description":"downloaded image files","tools":["execute_shell_command"]}]`;
 
         try {
           const response = await llm.chat({
@@ -141,13 +483,113 @@ Return ONLY a JSON array of objects with "type" and "description" fields, for ex
           const content = response.choices[0]?.message?.content || '';
           const match = content.match(/\[[\s\S]*\]/);
           if (match) {
-            return JSON.parse(match[0]) as Array<{
+            const parsed = JSON.parse(match[0]) as Array<{
               type: DataEntity['type'];
               description: string;
+              tools?: string[];
             }>;
+            return parsed;
           }
         } catch {
-          // 解析失败时返回空候选，由规划器决定是否可直达
+          // 解析失败时返回空候选，由规划器回退到内禀能力
+        }
+        return [];
+      },
+
+      /**
+       * LLM 工具选择（理念 7：LLM 作为通用工具模块）
+       *
+       * 当 RoutePlanner 的结构化匹配和文本匹配均失败时调用。
+       * LLM 能理解任务语义，选择最适合的工具，
+       * 弥补工具 produces 声明不精确导致的匹配失败。
+       */
+      selectTools: async ({ start, goal, tools }) => {
+        const realTools = tools.filter((t) => t.kind !== 'intrinsic');
+        if (realTools.length === 0) return [];
+
+        const toolDescriptions = realTools
+          .map((tool) => {
+            const pc = [
+              `produces: [${tool.produces?.join(', ') || 'unknown'}]`,
+              `consumes: [${tool.consumes?.join(', ') || 'unknown'}]`,
+            ].join(', ');
+            return `- ${tool.name}: ${tool.description} (${pc})`;
+          })
+          .join('\n');
+
+        const prompt = `You are a tool selection assistant. Given a start entity and a goal entity, select the most appropriate tools to transform the start into the goal.
+
+Start entity: ${start.type} (${String(start.summary || '')})
+Goal entity: ${goal.type} (${String(goal.summary || '')})
+
+Available tools:
+${toolDescriptions}
+
+Select 1-3 tools that are most suitable for this transformation. Consider:
+- What operation is needed to transform the start entity into the goal entity?
+- Which tools can perform that operation?
+- For search tasks: use web_search
+- For downloading files: use execute_shell_command (with curl/wget)
+- For reading web pages: use web_fetch
+- For file operations: use read_file, list_directory, or execute_shell_command
+- For generating final text output: use generate_final_output
+
+Return ONLY a JSON array of tool name strings, for example:
+["web_search", "execute_shell_command"]`;
+
+        try {
+          const response = await llm.chat({
+            messages: [{ role: 'user', content: prompt }],
+            temperature: 0.2,
+            maxTokens: 256,
+          });
+          const content = response.choices[0]?.message?.content || '';
+          const match = content.match(/\[[\s\S]*\]/);
+          if (match) {
+            const parsed = JSON.parse(match[0]) as string[];
+            // 过滤：只保留真实存在的工具名
+            const validNames = new Set(realTools.map((t) => t.name));
+            return parsed.filter((name) => validNames.has(name));
+          }
+        } catch {
+          // 解析失败时返回空，由规划器回退到内禀能力
+        }
+        return [];
+      },
+
+      /**
+       * LLM 语义工具匹配（理念 7 + 理念 11）
+       *
+       * 在 RoutePlanner 结构化+文本匹配均失败时调用。
+       * 与 selectTools 的区别：此方法在路由匹配阶段判断直达路径是否存在，
+       * 而 selectTools 在已确定需要工具时选择具体工具。
+       */
+      matchToolsSemantic: async ({ start, goal, tools }) => {
+        if (tools.length === 0) return [];
+
+        const toolDescriptions = tools
+          .map((t) => `- ${t.name}: ${t.description}`)
+          .join('\n');
+
+        const prompt = `Given a start entity and a goal entity, determine which tools can directly transform the start into the goal.
+
+Start entity: ${start.type} (${String(start.summary || '')})
+Goal entity: ${goal.type} (${String(goal.summary || '')})
+
+Available tools:
+${toolDescriptions}
+
+Which tools can perform this transformation? Return ONLY a JSON array of tool name strings, for example: ["web_search", "execute_shell_command"]
+If no tool can do this directly, return []`;
+
+        try {
+          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 256 });
+          if (Array.isArray(result)) {
+            const validNames = new Set(tools.map((t) => t.name));
+            return result.filter((n): n is string => typeof n === 'string' && validNames.has(n));
+          }
+        } catch {
+          // LLM 失败时返回空
         }
         return [];
       },
@@ -155,68 +597,212 @@ Return ONLY a JSON array of objects with "type" and "description" fields, for ex
   }
 
   /**
+   * 构建一个使用指定工具列表的锚点
+   * 参考 anchor-planner.ts 中的 buildAnchorWithTools 模式
+   * 理念 14：Anchor 仅声明式描述情景状态，任务操作由 Transition 承载
+   */
+  private buildAnchorWithTools(
+    start: DataEntity,
+    goal: DataEntity,
+    _tools: string[],
+  ): Anchor {
+    return {
+      id: `anchor_${randomUUID().slice(0, 8)}`,
+      name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
+      inputEntities: [this.toRequirement(start)],
+      outputEntity: this.toRequirement(goal, false),
+    };
+  }
+
+  /** 将数据实体转换为实体需求 */
+  private toRequirement(entity: DataEntity, mustExist: boolean = true): EntityRequirement {
+    return {
+      type: entity.type,
+      mustExist,
+      description: entity.summary || `${entity.type} entity`,
+    };
+  }
+
+  /** 生成人类可读的实体标签 */
+  private entityLabel(entity: DataEntity): string {
+    return entity.summary ? `${entity.type}(${entity.summary})` : entity.type;
+  }
+
+  /**
    * 组装 EFSMDefinition
-   * - 为每个锚点生成具体的 promptTemplate（取代占位 "Transform X into Y"）
+   * - 为每个 transition 生成具体的 promptTemplate（取代占位 "Transform X into Y"）
    * - 主路径 transition 串联相邻锚点，guard 检查源锚点 output 已产出
    * - goal 检查终端锚点 output 已产出
+   * - 理念 14：Anchor 纯声明式，Transition 承载所有任务操作
+   * - P0 修复：从 AnchorEntry.tools 提取 availableTools（之前始终为空）
    */
-  private assembleEFSM(anchors: Anchor[], goalEntity: DataEntity): EFSMDefinition {
-    // 丰富每个锚点的 promptTemplate（理念 7：per-anchor 上下文设计）
-    const enrichedAnchors = anchors.map((a) => this.enrichPromptTemplate(a));
-
-    const transitions: Transition[] = [];
-    for (let i = 0; i < enrichedAnchors.length - 1; i++) {
-      const from = enrichedAnchors[i];
-      const to = enrichedAnchors[i + 1];
-      const guard: GuardCondition = {
-        description: `Output of anchor "${from.name}" exists`,
-        evaluate: (ctx) => !!ctx.getOutput(),
+  private assembleEFSM(entries: AnchorEntry[], goalEntity: DataEntity): EFSMDefinition {
+    // 理念 5（第12行）：自然语言任务同样是前后两个锚点的情景转换
+    // 即使没有中间数据产出，用户实体和系统实体的状态也发生了变化，需要流转
+    // 当规划器只产出一个锚点时（direct 路径，无中间锚点），
+    // 拆分为起始锚点(1a) + 结果锚点(1b)，保证所有任务都有状态流转
+    let splitStartAnchorId: string | null = null;
+    if (entries.length === 1) {
+      const single = entries[0];
+      const startReq = single.anchor.inputEntities[0];
+      // 起始锚点(1a)：描述起始状态（user_input + system_stance 等已有实体）
+      // inner loop 在此锚点执行，产出 draft_output（v1.2 fix：起始锚点无 incoming，
+      // driveEFSM 使用首个 outgoing transition 的 action 执行 inner loop）
+      const startAnchor: Anchor = {
+        id: `anchor_${randomUUID().slice(0, 8)}`,
+        name: `1a: ${startReq ? startReq.type : 'start'}`,
+        inputEntities: single.anchor.inputEntities,
+        outputEntity: single.anchor.outputEntity,
       };
-      transitions.push({
-        from: from.id,
-        to: to.id,
-        name: `${from.id}-->${to.id}`,
-        guard,
-      });
+      // 结果锚点(1b)：描述结果状态（状态检查点，不重复执行 inner loop）
+      const goalAnchor: Anchor = {
+        id: `anchor_${randomUUID().slice(0, 8)}`,
+        name: `1b: ${single.anchor.outputEntity.type}`,
+        inputEntities: [startAnchor.outputEntity],
+        outputEntity: single.anchor.outputEntity,
+      };
+      entries = [
+        { anchor: startAnchor, tools: single.tools },
+        { anchor: goalAnchor, tools: [] },
+      ];
+      splitStartAnchorId = startAnchor.id;
     }
 
-    const terminalId = enrichedAnchors[enrichedAnchors.length - 1]?.id ?? '';
+    const anchors = entries.map((e) => e.anchor);
+    const toolsByAnchorId = new Map<string, string[]>(entries.map((e) => [e.anchor.id, e.tools]));
+    const transitions: Transition[] = [];
+    for (let i = 0; i < entries.length - 1; i++) {
+      const fromEntry = entries[i];
+      const toEntry = entries[i + 1];
+      const guard: GuardCondition = {
+        description: `Output of anchor "${fromEntry.anchor.name}" exists`,
+        evaluate: (ctx) => !!ctx.getOutput(),
+      };
+      // 为 transition 生成具体 promptTemplate 和附带任务操作字段
+      const transition = this.buildTransition(
+        fromEntry.anchor,
+        toEntry.anchor,
+        guard,
+        toolsByAnchorId.get(fromEntry.anchor.id) ?? [],
+      );
+      transitions.push(transition);
+    }
+
+    // 两锚点拆分时，goal 检查起始锚点（1a）的 output，而非终端锚点（1b）。
+    // 原因：inner loop 在起始锚点执行并产出 draft_output（provenance.anchorId = 1a.id），
+    // 结果锚点（1b）仅作状态标记，不重复执行 inner loop。
+    // 多锚点 EFSM 仍检查终端锚点（每个锚点各自执行 inner loop 产出各自 output）。
+    const goalAnchorId = splitStartAnchorId
+      ?? entries[entries.length - 1]?.anchor.id
+      ?? '';
     const goal: GoalCondition = {
-      description: `Terminal anchor "${terminalId}" produced output (${goalEntity.type})`,
+      description: `Anchor "${goalAnchorId}" produced output (${goalEntity.type})`,
       evaluate: (entities) =>
         entities.some(
-          (e) => e.provenance?.anchorId === terminalId && e.type === 'draft_output',
+          (e) => e.provenance?.anchorId === goalAnchorId && e.type === 'draft_output',
         ),
     };
 
     return {
-      anchors: enrichedAnchors,
+      anchors,
       transitions,
-      start: enrichedAnchors[0]?.id ?? '',
+      start: anchors[0]?.id ?? '',
       goal,
     };
   }
 
   /**
-   * 为锚点生成具体的 promptTemplate（取代占位 "Transform X into Y"）
-   * 基于 input/output 实体需求与可用工具描述
+   * 理念 14：为源锚点→目标锚点构建 Transition，
+   * 附带 promptTemplate、availableTools、maxRounds 等任务操作字段。
+   * tool 名称从源锚点的实体描述中推导（兼容原 enrichPromptTemplate 逻辑）。
+   *
+   * P0 修复：availableTools 不再写死为空数组，由 planRecursive 经 AnchorEntry.tools 注入。
+   * 理念 15：根据目标锚点 outputEntity 类型生成验证器列表。
    */
-  private enrichPromptTemplate(anchor: Anchor): Anchor {
-    const inputDesc = anchor.inputEntities
+  private buildTransition(
+    from: Anchor,
+    to: Anchor,
+    guard: GuardCondition,
+    availableTools: string[],
+  ): Transition {
+    const inputDesc = from.inputEntities
       .map((r) => `${r.type}${r.subtype ? `/${r.subtype}` : ''}`)
       .join(', ');
-    const outputDesc = `${anchor.outputEntity.type}${anchor.outputEntity.subtype ? `/${anchor.outputEntity.subtype}` : ''}`;
-    const toolsDesc =
-      anchor.availableTools.length > 0
-        ? `\nUse only these tools: ${anchor.availableTools.join(', ')}.`
-        : '\nNo external tools; produce the output directly.';
+    const outputDesc = `${to.outputEntity.type}${to.outputEntity.subtype ? `/${to.outputEntity.subtype}` : ''}`;
 
-    const promptTemplate = `Transform ${inputDesc || 'input'} into ${outputDesc}.` +
-      `\nGoal: ${anchor.outputEntity.description}` +
-      toolsDesc +
-      `\nProduce a ${anchor.outputEntity.type} entity as output.`;
+    // P3 修复（理念 5 非模板化）：从锚点描述中拼接 prompt 而非固定模板。
+    // 输入输出由 inputEntities/outputEntity 描述，工具列表由 availableTools 提供。
+    const toolHint = availableTools.length > 0
+      ? `\nUse only these tools: ${availableTools.join(', ')}.`
+      : '';
+    const promptTemplate =
+      `Transform ${inputDesc || 'input'} into ${outputDesc}.` +
+      `\nGoal: ${to.outputEntity.description}` +
+      `\nProduce a ${to.outputEntity.type} entity as output.` +
+      toolHint;
 
-    return { ...anchor, promptTemplate };
+    // 理念 15：根据目标锚点 outputEntity 类型生成验证器
+    const verifiers = this.generateVerifiers(to);
+
+    return {
+      from: from.id,
+      to: to.id,
+      name: `${from.id}-->${to.id}`,
+      guard,
+      // 理念 14：action 由工厂创建（Task 8：assembleEFSM 注入占位 action，
+      // WorkflowEngine.runAnchorChain 在 driveEFSM 前覆盖为真实 6 步执行 action）
+      action: createPlaceholderTransitionAction(),
+      promptTemplate,
+      availableTools,
+      maxRounds: 10,
+      verifiers,
+    };
+  }
+
+  /**
+   * 理念 15：根据目标锚点 outputEntity 类型生成验证器列表
+   *
+   * 验证策略：
+   * - output_exists: 验证产出了 output 实体（所有非起始锚点）
+   * - output_non_empty: 验证 output 内容非空
+   * - output_type_match: 验证 output 类型与锚点期望匹配
+   * - file_exists: 当 outputEntity 描述涉及文件操作时验证文件存在
+   * - file_is_valid: 当 outputEntity 描述涉及图片/文件下载时验证文件有效性
+   *
+   * 公开方法：供 WorkflowEngine 在单锚点 fallback 路径中调用，
+   * 为无 transition 的单锚点 EFSM 生成验证器
+   */
+  generateVerifiers(targetAnchor: Anchor): string[] {
+    const verifiers: string[] = ['output_exists', 'output_non_empty'];
+    const outputType = targetAnchor.outputEntity.type;
+    const desc = (targetAnchor.outputEntity.description || '').toLowerCase();
+
+    // 类型匹配验证
+    verifiers.push('output_type_match');
+
+    // 涉及文件操作（下载、创建、写入）
+    if (
+      desc.includes('download') ||
+      desc.includes('file') ||
+      desc.includes('image') ||
+      desc.includes('图片') ||
+      desc.includes('文件') ||
+      desc.includes('下载')
+    ) {
+      verifiers.push('file_exists');
+      // 图片类文件额外验证有效性
+      if (
+        desc.includes('image') ||
+        desc.includes('图片') ||
+        desc.includes('.jpg') ||
+        desc.includes('.png') ||
+        desc.includes('.gif')
+      ) {
+        verifiers.push('file_is_valid');
+      }
+    }
+
+    return verifiers;
   }
 }
 

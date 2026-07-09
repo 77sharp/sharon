@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { AnchorPlanner } from './anchor-planner.js';
-import type { PlanningLLM, ToolDescription } from './anchor-planner.js';
-import type { DataEntity } from './types.js';
+import type { PlanningLLM, ToolDescription, IntermediateCandidate } from './anchor-planner.js';
+import type { DataEntity, DataEntityType } from './types.js';
 
 function createEntity(
   partial: Partial<DataEntity> & { id: string; type: DataEntity['type'] },
@@ -47,7 +47,6 @@ describe('AnchorPlanner', () => {
     expect(anchors[0].inputEntities).toHaveLength(1);
     expect(anchors[0].inputEntities[0].type).toBe('user_input');
     expect(anchors[0].outputEntity.type).toBe('final_output');
-    expect(anchors[0].availableTools).toContain('generate_final_output');
     expect(llm.suggestIntermediateEntities).not.toHaveBeenCalled();
   });
 
@@ -71,13 +70,13 @@ describe('AnchorPlanner', () => {
       suggestIntermediateEntities: vi.fn(async ({ start, goal }) => {
         if (start.summary === 'docx_file' && goal.summary === 'outline_file') {
           return [
-            { type: 'intermediate_data', description: 'xml_doc' },
-            { type: 'intermediate_data', description: 'raw_text' },
+            { type: 'intermediate_data' as DataEntityType, description: 'xml_doc' },
+            { type: 'intermediate_data' as DataEntityType, description: 'raw_text' },
           ];
         }
 
         if (start.summary === 'xml_doc' && goal.summary === 'outline_file') {
-          return [{ type: 'document', description: 'structured_data' }];
+          return [{ type: 'document' as DataEntityType, description: 'structured_data' }];
         }
 
         return [];
@@ -103,18 +102,15 @@ describe('AnchorPlanner', () => {
 
     expect(anchors[0].inputEntities[0].description).toBe('docx_file');
     expect(anchors[0].outputEntity.description).toBe('xml_doc');
-    expect(anchors[0].availableTools).toContain('docx_to_xml');
 
     expect(anchors[1].inputEntities[0].description).toBe('xml_doc');
     expect(anchors[1].outputEntity.description).toBe('structured_data');
-    expect(anchors[1].availableTools).toContain('xml_to_structured');
 
     expect(anchors[2].inputEntities[0].description).toBe('structured_data');
     expect(anchors[2].outputEntity.description).toBe('outline_file');
-    expect(anchors[2].availableTools).toContain('structured_to_outline');
   });
 
-  it('throws an error when no plan can be found', async () => {
+  it('throws an error when no plan can be found and no intrinsic fallback exists', async () => {
     const tools = createToolRegistry([]);
     const llm: PlanningLLM = {
       suggestIntermediateEntities: vi.fn().mockResolvedValue([]),
@@ -124,6 +120,48 @@ describe('AnchorPlanner', () => {
     const start = createEntity({ id: 'u1', type: 'user_input', content: 'hello' });
     const goal = createEntity({ id: 'g1', type: 'final_output' });
 
-    await expect(planner.plan(start, goal)).rejects.toThrow('No intermediate entities suggested');
+    await expect(planner.plan(start, goal)).rejects.toThrow('No feasible path');
+  });
+
+  it('falls back to intrinsic anchor when no real tools match but intrinsic exists', async () => {
+    const tools = createToolRegistry([
+      { name: 'generate_final_output', description: 'Generate final_output from user_input', kind: 'intrinsic' },
+    ]);
+    const llm: PlanningLLM = {
+      suggestIntermediateEntities: vi.fn().mockResolvedValue([]),
+    };
+
+    const planner = new AnchorPlanner(tools, llm);
+    const start = createEntity({ id: 'u1', type: 'user_input', content: 'hello' });
+    const goal = createEntity({ id: 'g1', type: 'final_output' });
+
+    const anchors = await planner.plan(start, goal);
+
+    expect(anchors).toHaveLength(1);
+    expect(llm.suggestIntermediateEntities).toHaveBeenCalled();
+  });
+
+  it('plans multi-anchor chain when LLM suggests intermediate with tools', async () => {
+    const tools = createToolRegistry([
+      { name: 'web_search', description: 'Search the web for information', kind: 'tool' },
+      { name: 'generate_final_output', description: 'Generate final_output from user_input', kind: 'intrinsic' },
+    ]);
+    const llm: PlanningLLM = {
+      suggestIntermediateEntities: vi.fn(async ({ start, goal }) => {
+        if (start.type === 'user_input' && goal.type === 'final_output') {
+          return [{ type: 'tool_result' as DataEntityType, description: 'web search results', tools: ['web_search'] }];
+        }
+        return [];
+      }),
+    };
+
+    const planner = new AnchorPlanner(tools, llm);
+    const start = createEntity({ id: 'u1', type: 'user_input', content: 'search for images' });
+    const goal = createEntity({ id: 'g1', type: 'final_output' });
+
+    const anchors = await planner.plan(start, goal);
+
+    expect(anchors).toHaveLength(2);
+    expect(anchors[0].outputEntity.type).toBe('tool_result');
   });
 });

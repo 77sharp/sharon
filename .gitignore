@@ -11,6 +11,12 @@ build/
 
 # 运行期数据
 .sharon/
+.workspace/
+
+# 临时测试脚本与产物
+tmp-*.ts
+tmp-*.js
+workspace/
 
 # 系统文件
 .DS_Store

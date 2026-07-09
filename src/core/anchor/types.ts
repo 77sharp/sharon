@@ -96,7 +96,7 @@ export interface GuardCondition {
   evaluate: (ctx: AnchorContext) => boolean | Promise<boolean>;
 }
 
-/** 锚点 */
+/** 锚点（理念 14：纯声明式数据结构，仅描述情景状态，不包含任务操作） */
 export interface Anchor {
   /** 锚点 ID */
   id: string;
@@ -108,14 +108,6 @@ export interface Anchor {
   outputEntity: EntityRequirement;
   /** 进入该锚点的守护条件 */
   guard?: GuardCondition;
-  /** 该锚点的 prompt 模板 */
-  promptTemplate: string;
-  /** 该锚点可使用的工具 */
-  availableTools: string[];
-  /** 内部 tool-call loop 上限 */
-  maxRounds: number;
-  /** 输出验证器列表 */
-  verifiers: string[];
 }
 
 /** 锚点上下文 */
@@ -132,6 +124,10 @@ export interface AnchorContext {
   intermediate: DataEntity[];
   /** 本锚点产出的最终实体 */
   output?: DataEntity;
+  /** 该锚点对应的用户实体（理念 10：每个锚点拥有各自的用户实体） */
+  userEntity: DataEntity;
+  /** 该锚点对应的系统立场实体（理念 10：每个锚点拥有各自的系统实体） */
+  systemStanceEntity: DataEntity;
   /** 已执行的轮次 */
   roundCount: number;
   /** 中断信号 */
@@ -162,7 +158,7 @@ export interface AnchorContext {
   addEntity(entity: DataEntity): void;
 }
 
-/** 状态转换 */
+/** 状态转换（理念 14：Transition 为执行体容器，承载所有任务操作） */
 export interface Transition {
   /** 源锚点 */
   from: string;
@@ -172,8 +168,44 @@ export interface Transition {
   name: string;
   /** 守护条件 */
   guard?: GuardCondition;
-  /** 转换动作：如清理中间实体、记录日志 */
-  action?: (ctx: AnchorContext) => void | Promise<void>;
+  /** 转换动作：执行后返回新的 AnchorContext（操作完成后实体状态可能变化） */
+  action: (ctx: AnchorContext) => Promise<AnchorContext>;
+  /** 该转换的 prompt 模板 */
+  promptTemplate: string;
+  /** 该转换可使用的工具 */
+  availableTools: string[];
+  /** 内部 tool-call loop 上限 */
+  maxRounds: number;
+  /** 输出验证器列表（理念 15：按名称引用 VerifierModule 中注册的验证器） */
+  verifiers: string[];
+}
+
+/**
+ * 验证结果（理念 15：状态验证）
+ */
+export interface VerifierResult {
+  /** 是否通过验证 */
+  valid: boolean;
+  /** 失败原因（valid=false 时有值） */
+  reason?: string;
+}
+
+/**
+ * 验证器函数类型（理念 15）
+ * 在锚点进入并执行 action 后，对 AnchorContext 进行状态验证
+ */
+export type VerifierFn = (ctx: AnchorContext) => Promise<VerifierResult> | VerifierResult;
+
+/**
+ * 命名验证器（注册到 VerifierModule 中，由 transition.verifiers 按名称引用）
+ */
+export interface NamedVerifier {
+  /** 验证器名称（唯一，对应 transition.verifiers 中的字符串） */
+  name: string;
+  /** 验证器描述 */
+  description: string;
+  /** 验证函数 */
+  verify: VerifierFn;
 }
 
 /** 目标条件 */

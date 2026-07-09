@@ -10,11 +10,13 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { exec } from 'node:child_process';
 import type { IModule, ModuleContext } from '../module-registry.js';
 import type { ToolModule } from '../module-registry.js';
-import type { AgentTool, ToolResult, ValidationResult } from '../../types/agent.js';
+import type { AgentTool, ToolResult, ValidationResult, ToolExecutionContext } from '../../types/agent.js';
 import type { DataEntity } from '../anchor/types.js';
 import type { EntityModule } from './entity-module.js';
+import type { LlmModule } from './llm-module.js';
 
 /** 工具能力声明 */
 export interface ToolCapability {
@@ -22,6 +24,16 @@ export interface ToolCapability {
   description: string;
   /** 能力来源：真实工具 / 内禀能力（如 LLM 直接生成） */
   kind: 'tool' | 'intrinsic';
+  /**
+   * 能力边界声明（v1.2 扩展 — 语义级工具能力建模）
+   * produces: 该能力产出的实体类型列表
+   * consumes: 该能力消费的实体类型列表
+   * RoutePlanner 优先用此做精确结构化匹配；缺失则回退到文本匹配
+   */
+  produces?: string[];
+  consumes?: string[];
+  /** 来源签名（可追溯性） */
+  signature?: string;
 }
 
 /** 工具注册请求 */
@@ -46,6 +58,20 @@ export interface ToolRegistrationResult {
   accepted: boolean;
   toolName?: string;
   reason?: string;
+}
+
+/** LLM 生成的工具 schema（工具自创用） */
+interface ToolCreationSpec {
+  name: string;
+  description?: string;
+  parameters: Record<string, {
+    type?: string;
+    description?: string;
+    required?: boolean;
+  }>;
+  produces?: string[];
+  consumes?: string[];
+  shellCommand: string;
 }
 
 /** 内禀能力：LLM 可直接生成的能力（非真实工具，仅供规划器匹配） */
@@ -75,9 +101,20 @@ export class ToolRegistrarModule implements IModule {
    * 通过 → tool_registered 实体 + 注册到 ToolManager；拒绝 → tool_registration_rejected 实体
    */
   async requestRegister(req: ToolRegistrationRequest): Promise<ToolRegistrationResult> {
+    // 流程展示：理念 4 — 工具强验证
+    const { showConcept } = await import('../flow-display.js');
+    showConcept(4, 'progress', [
+      `请求注册工具: ${req.name}`,
+      `来源: ${req.source}${req.signature ? ' (签名: ' + req.signature.slice(0, 16) + '...)' : ''}`,
+      `能力边界: produces=${req.produces?.join(',') || '(未声明)'} consumes=${req.consumes?.join(',') || '(未声明)'}`,
+    ], '工具注册请求');
+
     const validation = this.validate(req);
     if (!validation.valid) {
       await this.emitRejected(req, validation.reason || 'validation failed');
+      showConcept(4, 'failed', [
+        `✗ 工具 ${req.name} 验证失败: ${validation.reason}`,
+      ], '工具注册被拒');
       return { accepted: false, reason: validation.reason };
     }
 
@@ -92,6 +129,9 @@ export class ToolRegistrarModule implements IModule {
     } catch (e) {
       const reason = `dry-run failed: ${e instanceof Error ? e.message : String(e)}`;
       await this.emitRejected(req, reason);
+      showConcept(4, 'failed', [
+        `✗ 工具 ${req.name} dry-run 失败: ${reason}`,
+      ], '工具 dry-run 失败');
       return { accepted: false, reason };
     }
 
@@ -103,6 +143,10 @@ export class ToolRegistrarModule implements IModule {
       execute: req.execute as AgentTool['execute'],
       inputSchema: req.inputSchema,
       validateInput: req.validateInput,
+      // v1.2 扩展：把 produces/consumes 复制到 AgentTool 上，
+      // RoutePlanner 优先用此做精确结构化匹配
+      produces: req.produces,
+      consumes: req.consumes,
     };
 
     const toolModule = this.ctx?.getModule<ToolModule>('tools');
@@ -120,21 +164,243 @@ export class ToolRegistrarModule implements IModule {
     }
 
     await this.emitRegistered(req);
+    // 流程展示：理念 4 — 工具注册成功
+    showConcept(4, 'done', [
+      `✓ 工具 ${req.name} 注册成功`,
+      `  produces: [${req.produces?.join(', ') || 'intermediate_data'}]`,
+      `  consumes: [${req.consumes?.join(', ') || 'user_input'}]`,
+      '已写入 tool_registered 实体，可被 RoutePlanner 匹配',
+    ], '工具注册成功');
     return { accepted: true, toolName: req.name };
   }
 
   /**
    * 声明可用能力（真实工具 + 内禀能力），供 AnchorPlannerModule 匹配
+   * v1.2 扩展：从 AgentTool.produces/consumes 提取精确能力边界
+   * 对于没有显式声明的工具，做 produces/consumes 启发式推断：
+   *   - consumes: 从 parameters schema 字段名推断（常见：file/document/user_input）
+   *   - produces: 优先从 name 模式（如 "xxx_to_yyy"）推断，否则标记 "intermediate_data"
    */
   describeCapabilities(): ToolCapability[] {
     const toolModule = this.ctx?.getModule<ToolModule>('tools');
     const tools = toolModule ? toolModule.getManager().getAll() : [];
-    const toolCaps: ToolCapability[] = tools.map((t) => ({
-      name: t.name,
-      description: t.description,
-      kind: 'tool',
-    }));
+    const toolCaps: ToolCapability[] = tools.map((t) => {
+      const cap: ToolCapability = {
+        name: t.name,
+        description: t.description,
+        kind: 'tool',
+      };
+      if (t.produces && t.produces.length > 0) {
+        cap.produces = t.produces;
+      } else {
+        const inferred = this.inferProduces(t);
+        if (inferred) cap.produces = inferred;
+      }
+      if (t.consumes && t.consumes.length > 0) {
+        cap.consumes = t.consumes;
+      } else {
+        const inferred = this.inferConsumes(t);
+        if (inferred) cap.consumes = inferred;
+      }
+      return cap;
+    });
     return [...toolCaps, ...INTRINSIC_CAPABILITIES];
+  }
+
+  /**
+   * LLM 驱动的工具自创（理念 4：工具自创链路）
+   *
+   * 当规划器无法为 start→goal 找到匹配工具时，调用本方法让 LLM 生成完整 tool schema
+   * （name/description/parameters/produces/consumes/shellCommand），构造 execute 函数
+   * 并通过 requestRegister 强验证注册。
+   *
+   * 自创工具的 execute 基于 shell 命令模板：LLM 生成带 ${paramName} 占位符的命令，
+   * execute 函数替换占位符后执行（参数做 shell 转义防注入）。
+   *
+   * @param start 起始数据实体
+   * @param goal 目标数据实体
+   * @returns 注册成功返回工具名，失败返回 null
+   */
+  async createToolFromLLM(start: DataEntity, goal: DataEntity): Promise<string | null> {
+    const llm = this.ctx?.getModule<LlmModule>('llm');
+    if (!llm) {
+      return null;
+    }
+
+    // 1. LLM 生成 tool schema
+    const prompt = this.buildToolCreationPrompt(start, goal);
+    let schema: unknown;
+    try {
+      schema = await llm.extract({ prompt, temperature: 0.1, maxTokens: 1024 });
+    } catch {
+      return null;
+    }
+    if (!schema || typeof schema !== 'object') {
+      return null;
+    }
+
+    const spec = schema as ToolCreationSpec;
+    // 基本字段校验
+    if (!spec.name || !spec.shellCommand || !spec.parameters) {
+      return null;
+    }
+    // 工具名规范化：snake_case
+    const toolName = spec.name.replace(/[^a-z0-9_]/gi, '_').toLowerCase();
+
+    // 2. 构造 execute 函数（shell 命令模板执行）
+    const shellCommand = spec.shellCommand;
+    const paramSchema: Record<string, AgentTool['parameters'][string]> = {};
+    for (const [key, val] of Object.entries(spec.parameters)) {
+      paramSchema[key] = {
+        type: val.type || 'string',
+        description: val.description || '',
+        required: val.required !== false,
+      };
+    }
+
+    const execute = async (
+      args: Record<string, unknown>,
+      context?: ToolExecutionContext,
+    ): Promise<ToolResult> => {
+      // 验证必需参数（dry-run 时 args 为空，返回错误但不抛异常）
+      const requiredParams = Object.entries(paramSchema)
+        .filter(([, s]) => s.required)
+        .map(([k]) => k);
+      for (const reqParam of requiredParams) {
+        if (args[reqParam] === undefined || args[reqParam] === null || args[reqParam] === '') {
+          return { success: false, data: null, error: `Missing required parameter: ${reqParam}` };
+        }
+      }
+
+      // 替换 ${paramName} 占位符，做 shell 转义防注入
+      let cmd = shellCommand;
+      for (const [key, val] of Object.entries(args)) {
+        if (val === undefined || val === null) continue;
+        const strVal = String(val);
+        // shell 转义：单引号包裹，内部单引号转义
+        const escaped = `'${strVal.replace(/'/g, "'\\''")}'`;
+        cmd = cmd.split('${' + key + '}').join(escaped);
+      }
+
+      // 执行 shell 命令
+      return new Promise<ToolResult>((resolve) => {
+        const child = exec(cmd, { timeout: 30000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+          if (error) {
+            resolve({ success: false, data: null, error: stderr.trim() || error.message, retryable: true });
+          } else {
+            resolve({ success: true, data: stdout });
+          }
+        });
+        if (child.stdout && context?.onStdout) {
+          child.stdout.on('data', (d) => context.onStdout?.(d.toString()));
+        }
+        if (child.stderr && context?.onStderr) {
+          child.stderr.on('data', (d) => context.onStderr?.(d.toString()));
+        }
+      });
+    };
+
+    // 3. 构造注册请求并强验证注册
+    const req: ToolRegistrationRequest = {
+      name: toolName,
+      description: spec.description || `LLM-created tool: ${toolName}`,
+      parameters: paramSchema,
+      execute: execute as ToolRegistrationRequest['execute'],
+      source: 'llm',
+      signature: `llm-autocreate:${toolName}`,
+      produces: spec.produces?.length ? spec.produces : ['tool_result'],
+      consumes: spec.consumes?.length ? spec.consumes : [start.type],
+    };
+
+    const result = await this.requestRegister(req);
+    return result.accepted ? toolName : null;
+  }
+
+  /**
+   * 构建工具自创 prompt（让 LLM 生成完整 tool schema）
+   */
+  private buildToolCreationPrompt(start: DataEntity, goal: DataEntity): string {
+    return `You are a tool creation assistant. The system needs a tool to transform a start entity into a goal entity, but no existing tool can do this. Create a new tool.
+
+Start entity: type="${start.type}", summary="${start.summary || ''}"
+Goal entity: type="${goal.type}", summary="${goal.summary || ''}"
+
+Create a tool that can transform the start entity into the goal entity. The tool will execute a shell command to do the transformation.
+
+Respond with a JSON object (and ONLY the JSON, no explanation):
+{
+  "name": "snake_case_tool_name",
+  "description": "Brief description of what the tool does",
+  "parameters": {
+    "param_name": {
+      "type": "string",
+      "description": "What this parameter is for",
+      "required": true
+    }
+  },
+  "produces": ["entity_type_produced"],
+  "consumes": ["${start.type}"],
+  "shellCommand": "shell command with \${param_name} placeholders for substitution"
+}
+
+Rules:
+- Tool name MUST be snake_case (lowercase letters, numbers, underscores).
+- Parameters MUST have at least one required parameter.
+- shellCommand MUST use \${param_name} syntax for parameter substitution (the system will shell-escape values).
+- produces should be the entity type this tool outputs (e.g. "file", "tool_result", "document").
+- consumes should be ["${start.type}"].
+- The shell command should be a real, working command (e.g. curl for downloading, python3 -c for processing, etc).
+- Keep it simple and focused on transforming start to goal.`;
+  }
+
+  /**
+   * 启发式推断工具的 consumes（v1.2 扩展 — 语义级工具能力建模）
+   * 来源：parameters schema 字段名 → 实体类型
+   * 优先于 description 文本匹配：精确类型 vs 模糊关键词
+   */
+  private inferConsumes(tool: AgentTool): string[] | undefined {
+    const paramNames = Object.keys(tool.parameters || {});
+    const consumeHints: string[] = [];
+    const hintMap: Record<string, string> = {
+      file: 'file',
+      input_file: 'file',
+      source_file: 'file',
+      src: 'file',
+      path: 'file',
+      document: 'document',
+      input_doc: 'document',
+      src_doc: 'document',
+      text: 'document',
+      input: 'user_input',
+      query: 'user_input',
+      prompt: 'user_input',
+      user_input: 'user_input',
+    };
+    for (const p of paramNames) {
+      const key = p.toLowerCase();
+      if (hintMap[key]) consumeHints.push(hintMap[key]);
+    }
+    return consumeHints.length > 0 ? Array.from(new Set(consumeHints)) : undefined;
+  }
+
+  /**
+   * 启发式推断工具的 produces（v1.2 扩展 — 语义级工具能力建模）
+   * 来源 1：name 模式 "xxx_to_yyy" → yyy
+   * 来源 2：description 中 "to yyy" 模式
+   * 来源 3：fallback 到 "intermediate_data"（保守假设）
+   */
+  private inferProduces(tool: AgentTool): string[] | undefined {
+    // 模式 1: tool name "to" 模式
+    const toMatch = tool.name.match(/_to_([a-z0-9_]+)$/i);
+    if (toMatch) {
+      return [toMatch[1]];
+    }
+    // 模式 2: description "to X" 模式
+    const descMatch = (tool.description || '').match(/\b(?:to|into|as)\s+([a-z_][a-z0-9_]*)\b/i);
+    if (descMatch) {
+      return [descMatch[1].toLowerCase()];
+    }
+    return ['intermediate_data'];
   }
 
   // === 强验证 ===

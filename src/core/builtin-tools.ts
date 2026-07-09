@@ -24,7 +24,7 @@
  */
 
 import type { ToolResult, ToolExecutionContext } from '../types/agent.js';
-import { spawn } from 'node:child_process';
+import { spawn, exec } from 'node:child_process';
 
 /**
  * 内置工具集合
@@ -60,7 +60,9 @@ export const builtInTools = {
    */
   executeShellCommand: {
     name: 'execute_shell_command',
-    description: 'Execute a shell command and return its output',
+    description: 'Execute a shell command and return its output. Use this for file operations, downloading files (curl/wget), creating directories (mkdir), running scripts, and any system command.',
+    produces: ['tool_result'],
+    consumes: ['user_input'],
     parameters: {
       /** 要执行的 Shell 命令字符串 */
       command: {
@@ -100,8 +102,6 @@ export const builtInTools = {
         }
 
         return new Promise<ToolResult>((resolve) => {
-          const { exec } = require('node:child_process');
-          
           const childProcess = exec(command, {
             timeout,
             maxBuffer: 1024 * 1024
@@ -159,6 +159,8 @@ export const builtInTools = {
   getCurrentTime: {
     name: 'get_current_time',
     description: 'Get the current date and time',
+    produces: ['tool_result'],
+    consumes: ['user_input'],
     parameters: {
       /** 时间输出格式 */
       format: {
@@ -214,7 +216,9 @@ export const builtInTools = {
    */
   readFile: {
     name: 'read_file',
-    description: 'Read the contents of a file',
+    description: 'Read the content of a file',
+    produces: ['tool_result'],
+    consumes: ['file'],
     parameters: {
       /** 要读取的文件路径（绝对路径或相对路径） */
       path: {
@@ -288,7 +292,9 @@ export const builtInTools = {
    */
   writeFile: {
     name: 'write_file',
-    description: 'Write content to a file',
+    description: 'Write content to a file, creating it if it does not exist',
+    produces: ['file'],
+    consumes: ['user_input'],
     parameters: {
       /** 要写入的文件路径 */
       path: {
@@ -364,6 +370,8 @@ export const builtInTools = {
   listDirectory: {
     name: 'list_directory',
     description: 'List files and directories in a path',
+    produces: ['tool_result'],
+    consumes: ['file'],
     parameters: {
       /** 要列出的目录路径，默认为当前目录 */
       path: {
@@ -434,6 +442,8 @@ export const builtInTools = {
   executePython: {
     name: 'execute_python',
     description: 'Execute Python code and return the output. Use this for data processing, calculations, or any task that requires Python.',
+    produces: ['tool_result'],
+    consumes: ['user_input'],
     parameters: {
       /** Python 代码字符串 */
       code: {

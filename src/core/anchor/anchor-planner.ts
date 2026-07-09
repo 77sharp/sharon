@@ -11,6 +11,28 @@ export interface ToolDescription {
   name: string;
   /** 工具功能描述 */
   description: string;
+  /** 能力来源：真实工具 / 内禀能力（如 LLM 直接生成） */
+  kind?: 'tool' | 'intrinsic';
+  /**
+   * 工具产出的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
+   * RoutePlanner 优先用此做精确结构化匹配
+   */
+  produces?: string[];
+  /**
+   * 工具消费的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
+   * RoutePlanner 优先用此做精确结构化匹配
+   */
+  consumes?: string[];
+}
+
+/** LLM 建议的中间实体候选（可携带工具建议） */
+export interface IntermediateCandidate {
+  /** 中间实体类型 */
+  type: DataEntityType;
+  /** 中间实体描述 */
+  description: string;
+  /** 该步骤建议使用的工具名称列表 */
+  tools?: string[];
 }
 
 /** 工具注册表最小接口 */
@@ -19,14 +41,42 @@ export interface ToolRegistryLike {
   getAll(): ToolDescription[];
 }
 
-/** 用于生成候选中间实体的规划 LLM 接口 */
+/** 规划 LLM 接口（理念 7：LLM 作为通用工具模块） */
 export interface PlanningLLM {
   suggestIntermediateEntities(params: {
     start: DataEntity;
     goal: DataEntity;
     tools: ToolDescription[];
     maxCandidates: number;
-  }): Promise<Array<{ type: DataEntityType; description: string }>>;
+  }): Promise<IntermediateCandidate[]>;
+
+  /**
+   * LLM 工具选择：当 RoutePlanner 结构化/文本匹配均失败时，
+   * 由 LLM 根据任务语义选择最合适的工具。
+   *
+   * 解决工具 produces 声明不精确导致匹配失败的问题：
+   * 大多数工具 produces=['tool_result']，无法匹配 tool_result→file 等 transition。
+   * LLM 能理解任务语义，选择正确的工具（如 web_search 用于搜索、execute_shell_command 用于下载）。
+   */
+  selectTools(params: {
+    start: DataEntity;
+    goal: DataEntity;
+    tools: ToolDescription[];
+  }): Promise<string[]>;
+
+  /**
+   * LLM 语义工具匹配：当 RoutePlanner 结构化/文本匹配均失败时，
+   * 由 LLM 判断哪些工具能语义上完成 start→goal 变换。
+   *
+   * 与 selectTools 的区别：
+   * - selectTools：在 RoutePlanner 已确定需要中间锚点后选择工具
+   * - matchToolsSemantic：在 RoutePlanner 匹配阶段判断直达路径是否存在
+   */
+  matchToolsSemantic(params: {
+    start: DataEntity;
+    goal: DataEntity;
+    tools: ToolDescription[];
+  }): Promise<string[]>;
 }
 
 /** 规划器选项 */
@@ -61,45 +111,93 @@ export class AnchorPlanner {
       throw new Error(`Anchor planning exceeded maximum recursion depth (${this.maxDepth})`);
     }
 
+    // 1. 检查是否有真实工具可直接转换（排除内禀能力）
     if (this.canTransformDirectly(startEntity, goalEntity)) {
       return [this.buildDirectAnchor(startEntity, goalEntity)];
     }
 
-    const candidates = await this.llm.suggestIntermediateEntities({
-      start: startEntity,
-      goal: goalEntity,
-      tools: this.toolRegistry.getAll(),
-      maxCandidates: 3,
-    });
-
-    if (!candidates || candidates.length === 0) {
-      throw new Error(
-        `No intermediate entities suggested for ${this.entityLabel(startEntity)} -> ${this.entityLabel(goalEntity)}`,
-      );
+    // 2. 请求 LLM 建议中间实体（可携带工具建议）
+    let candidates: IntermediateCandidate[] = [];
+    try {
+      candidates = await this.llm.suggestIntermediateEntities({
+        start: startEntity,
+        goal: goalEntity,
+        tools: this.toolRegistry.getAll(),
+        maxCandidates: 3,
+      });
+    } catch {
+      // LLM 调用失败 → 回退到内禀能力单锚点
+      return this.fallbackToIntrinsic(startEntity, goalEntity);
     }
 
+    // 3. 无中间实体候选 → 回退到内禀能力单锚点（简单对话场景）
+    if (!candidates || candidates.length === 0) {
+      return this.fallbackToIntrinsic(startEntity, goalEntity);
+    }
+
+    // 4. 尝试每个候选中间实体
     for (const candidate of candidates) {
       const middle = this.toDataEntity(candidate);
       if (this.isSameEntity(middle, startEntity) || this.isSameEntity(middle, goalEntity)) {
         continue;
       }
 
-      if (!this.canTransformDirectly(startEntity, middle)) {
-        continue;
-      }
-
-      try {
-        const left = await this.planRecursive(startEntity, middle, depth + 1);
-        const right = await this.planRecursive(middle, goalEntity, depth + 1);
-        return left.concat(right);
-      } catch {
-        continue;
+      // 若 LLM 建议了工具，直接用建议工具构建锚点（绕过 canTransformDirectly）
+      // 否则用标签匹配检查 start→middle 是否可达
+      if (candidate.tools && candidate.tools.length > 0) {
+        const leftAnchor = this.buildAnchorWithTools(startEntity, middle, candidate.tools);
+        try {
+          const right = await this.planRecursive(middle, goalEntity, depth + 1);
+          return [leftAnchor, ...right];
+        } catch {
+          continue;
+        }
+      } else if (this.canTransformDirectly(startEntity, middle)) {
+        try {
+          const left = await this.planRecursive(startEntity, middle, depth + 1);
+          const right = await this.planRecursive(middle, goalEntity, depth + 1);
+          return left.concat(right);
+        } catch {
+          continue;
+        }
       }
     }
 
-    throw new Error(
-      `No feasible intermediate entity found for ${this.entityLabel(startEntity)} -> ${this.entityLabel(goalEntity)}`,
-    );
+    // 5. 所有候选都失败 → 回退到内禀能力单锚点
+    return this.fallbackToIntrinsic(startEntity, goalEntity);
+  }
+
+  /**
+   * 回退到内禀能力单锚点（如 generate_final_output）
+   * 当无真实工具可直达、且 LLM 无法建议可行中间实体时使用。
+   * 若无内禀能力可用，则抛出异常（真正无路径）。
+   */
+  private fallbackToIntrinsic(start: DataEntity, goal: DataEntity): Anchor[] {
+    const intrinsicTools = this.toolRegistry
+      .getAll()
+      .filter((t) => t.kind === 'intrinsic');
+
+    if (intrinsicTools.length === 0) {
+      throw new Error(
+        `No feasible path for ${this.entityLabel(start)} -> ${this.entityLabel(goal)}: no real tools match and no intrinsic fallback available`,
+      );
+    }
+
+    return [this.buildAnchorWithTools(start, goal, intrinsicTools.map((t) => t.name))];
+  }
+
+  /** 构建一个使用指定工具列表的锚点（用于 LLM 建议工具或内禀回退） */
+  private buildAnchorWithTools(
+    start: DataEntity,
+    goal: DataEntity,
+    _tools: string[],
+  ): Anchor {
+    return {
+      id: `anchor_${randomUUID().slice(0, 8)}`,
+      name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
+      inputEntities: [this.toRequirement(start)],
+      outputEntity: this.toRequirement(goal, false),
+    };
   }
 
   /** 判断是否存在工具可以直接从 start 转换到 goal */
@@ -107,11 +205,11 @@ export class AnchorPlanner {
     return this.findMatchingTools(start, goal).length > 0;
   }
 
-  /** 根据实体标签查找同时匹配 start 和 goal 的工具 */
+  /** 根据实体标签查找同时匹配 start 和 goal 的真实工具（排除内禀能力） */
   private findMatchingTools(start: DataEntity, goal: DataEntity): ToolDescription[] {
     const startLabels = this.entityLabels(start);
     const goalLabels = this.entityLabels(goal);
-    const tools = this.toolRegistry.getAll();
+    const tools = this.toolRegistry.getAll().filter((t) => t.kind !== 'intrinsic');
 
     return tools.filter((tool) => {
       const text = `${tool.name} ${tool.description}`.toLowerCase();
@@ -139,17 +237,11 @@ export class AnchorPlanner {
 
   /** 构建一个直接转换锚点 */
   private buildDirectAnchor(start: DataEntity, goal: DataEntity): Anchor {
-    const matchingTools = this.findMatchingTools(start, goal);
-
     return {
       id: `anchor_${randomUUID().slice(0, 8)}`,
       name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
       inputEntities: [this.toRequirement(start)],
       outputEntity: this.toRequirement(goal, false),
-      promptTemplate: `Transform ${this.entityLabel(start)} into ${this.entityLabel(goal)}`,
-      availableTools: matchingTools.map((tool) => tool.name),
-      maxRounds: 5,
-      verifiers: [],
     };
   }
 

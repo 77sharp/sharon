@@ -5,7 +5,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { ContextBuilderModule } from './context-builder-module.js';
-import type { Anchor, DataEntity } from '../anchor/types.js';
+import type { Anchor, Transition, DataEntity } from '../anchor/types.js';
 import type { AgentTool } from '../../types/agent.js';
 
 function makeEntity(id: string, type: DataEntity['type'], content: string, importance = 0.5): DataEntity {
@@ -28,6 +28,15 @@ function makeAnchor(availableTools: string[] = []): Anchor {
     name: 'test anchor',
     inputEntities: [],
     outputEntity: { type: 'final_output', mustExist: false, description: 'produce final output' },
+  };
+}
+
+function makeTransition(availableTools: string[] = []): Transition {
+  return {
+    from: '',
+    to: 'a1',
+    name: '->a1',
+    action: async (ctx) => ctx,
     promptTemplate: 'Transform user_input into final_output.',
     availableTools,
     maxRounds: 5,
@@ -65,8 +74,10 @@ describe('ContextBuilderModule.buildForAnchor', () => {
     const important = makeEntity('imp', 'user_input', 'x'.repeat(20), 1.0);
     const minor = makeEntity('min', 'intermediate_data', 'y'.repeat(2000), 0.1);
     const anchor = makeAnchor();
+    const transition = makeTransition();
 
     const { messages } = await mod.buildForAnchor({
+      transition,
       anchor,
       entities: [minor, important],
       tokenBudget: 100, // 很小预算
@@ -82,7 +93,9 @@ describe('ContextBuilderModule.buildForAnchor', () => {
   it('includes anchor goal guidance in system prompt', async () => {
     const mod = makeModule();
     const anchor = makeAnchor();
+    const transition = makeTransition();
     const { system } = await mod.buildForAnchor({
+      transition,
       anchor,
       entities: [],
       tokenBudget: 1000,
@@ -91,12 +104,14 @@ describe('ContextBuilderModule.buildForAnchor', () => {
     expect(system).toContain('Transform user_input into final_output.');
   });
 
-  it('filters tools by anchor.availableTools', async () => {
+  it('filters tools by transition.availableTools', async () => {
     const toolA: AgentTool = { name: 'tool_a', description: 'A', parameters: {}, execute: vi.fn() };
     const toolB: AgentTool = { name: 'tool_b', description: 'B', parameters: {}, execute: vi.fn() };
     const mod = makeModule({ tools: [toolA, toolB] });
-    const anchor = makeAnchor(['tool_a']);
+    const anchor = makeAnchor();
+    const transition = makeTransition(['tool_a']);
     const { system } = await mod.buildForAnchor({
+      transition,
       anchor,
       entities: [],
       tokenBudget: 1000,

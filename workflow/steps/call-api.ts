@@ -23,7 +23,20 @@ export async function callApi(ctx: WorkflowContext): Promise<StepResult> {
 
   // 获取所有可用的工具定义
   const toolModule = ctx.getModule<import('../../src/core/module-registry.js').ToolModule>('tools');
-  const tools = toolModule ? toolModule.getManager().toApiFormat() : [];
+  let tools = toolModule ? toolModule.getManager().toApiFormat() : [];
+
+  // 理念 14：如果 transition 指定了 availableTools，只传对应工具给 LLM
+  // 避免 LLM 使用不该使用的工具（规划器已根据 produces/consumes 确定了每段路径需要的工具）
+  // 但内禀能力（如 generate_final_output）不是真实工具，需要排除后检查
+  if (ctx.transition?.availableTools && ctx.transition.availableTools.length > 0) {
+    const INTRINSIC_CAPS = new Set(['generate_final_output']);
+    const realToolNames = ctx.transition.availableTools.filter((n) => !INTRINSIC_CAPS.has(n));
+    if (realToolNames.length > 0) {
+      const allowed = new Set(realToolNames);
+      tools = tools.filter((t: { function?: { name?: string } }) => allowed.has(t.function?.name || ''));
+    }
+    // 如果 availableTools 只包含内禀能力，保留所有真实工具（LLM 需要真实工具来执行任务）
+  }
 
   if (ctx.isStreaming) {
     // ===== 流式模式 =====

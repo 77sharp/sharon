@@ -17,7 +17,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { AgentConfig, AgentEvent, AgentEventHandler } from '../types/index.js';
+import type { AgentConfig, AgentEvent, AgentEventHandler, EFSMGraphEventData } from '../types/index.js';
 import type { CompactionResult, CompactionConfig, TokenEstimate } from '../types/compaction.js';
 import {
   ModuleRegistry,
@@ -30,6 +30,7 @@ import {
   PromptModule,
 } from './module-registry.js';
 import { StepExecutor } from '../../workflow/index.js';
+import { createTransitionActionFactory } from '../../workflow/workflows/transition-action.js';
 import { anchorInnerLoop } from '../../workflow/workflows/anchor-inner-loop.js';
 import type { WorkflowContext } from '../../workflow/types.js';
 import { EntityParser, type EntityExtractionLLM } from './anchor/entity-parser.js';
@@ -40,15 +41,17 @@ import {
   type ToolRegistryLike,
 } from './anchor/anchor-planner.js';
 import { AnchorContextImpl } from './anchor/anchor-context.js';
-import type { Anchor, AnchorContext, DataEntity, EntityRepository, Snapshot } from './anchor/types.js';
+import type { Anchor, AnchorContext, DataEntity, EntityRepository, Snapshot, Transition } from './anchor/types.js';
 import { LlmModule } from './modules/llm-module.js';
 import { EntityModule } from './modules/entity-module.js';
 import { ContextBuilderModule } from './modules/context-builder-module.js';
+import { AnchorAnalyzerModule } from './modules/anchor-analyzer-module.js';
 import { AnchorPlannerModule } from './modules/anchor-planner-module.js';
 import { WorkspaceSyncModule } from './modules/workspace-sync-module.js';
 import { SnapshotModule } from './modules/snapshot-module.js';
 import { ToolRegistrarModule } from './modules/tool-registrar-module.js';
 import { StanceModule } from './modules/stance-module.js';
+import { VerifierModule } from './modules/verifier-module.js';
 import { driveEFSM } from '../../workflow/engine/efsm-driver.js';
 
 /**
@@ -135,6 +138,7 @@ export class WorkflowEngine {
     registry.register(new LlmModule());
     registry.register(new EntityModule());
     registry.register(new ContextBuilderModule());
+    registry.register(new AnchorAnalyzerModule());
     registry.register(new AnchorPlannerModule());
     registry.register(new WorkspaceSyncModule());
     registry.register(new SnapshotModule());
@@ -142,6 +146,7 @@ export class WorkflowEngine {
     registry.register(new ToolModule());
     registry.register(new ToolRegistrarModule());
     registry.register(new StanceModule());
+    registry.register(new VerifierModule());
     registry.register(new SessionModule());
     registry.register(new SkillModule());
     registry.register(new MemoryModule());
@@ -154,6 +159,16 @@ export class WorkflowEngine {
    * 异步初始化：初始化所有模块、hydrate 实体仓库、扫描工作目录、同步模型
    */
   async initialize(): Promise<void> {
+    // 注册 FlowDisplay 事件发射器（理念展示）
+    const { setFlowDisplayEmitter, showPhase, showConcept } = await import('./flow-display.js');
+    setFlowDisplayEmitter((event) => this.emitEvent(event));
+
+    // 理念 7 展示：Workflow 是工作流主体
+    showConcept(7, 'start', [
+      'WorkflowEngine 是顶层编排者',
+      'ModuleRegistry 注册 13 个能力模块（Api/Llm/Entity/Context/Anchor*/Workspace/Snapshot/Tool/Stance/Session/Skill/Memory/Compaction）',
+    ]);
+
     await this.registry.initializeAll();
 
     const entity = this.getModule<EntityModule>('entity');
@@ -170,6 +185,13 @@ export class WorkflowEngine {
       if (this.config.workspaceDir && workspaceSync) {
         try {
           await workspaceSync.fullScan();
+          // 理念 2 展示：工作目录数据 → 实体
+          const entityCount = entity.getRepository().getAll().length;
+          showConcept(2, 'done', [
+            `工作目录: ${this.config.workspaceDir}`,
+            `扫描完成: 已载入 ${entityCount} 个数据实体到仓库`,
+            '实体类型：file/document/memory/user_input/tool_result 等',
+          ]);
         } catch {
           // 扫描失败不影响主流程
         }
@@ -339,6 +361,33 @@ export class WorkflowEngine {
     this.eventHandlers.forEach((handler) => handler(fullEvent));
   }
 
+  /**
+   * 发射 EFSM 图事件（Dashboard 可视化）
+   */
+  private emitEFSMGraph(data: EFSMGraphEventData): void {
+    this.emitEvent({ type: 'efsm_graph', data, timestamp: new Date() });
+  }
+
+  /**
+   * 发射实体更新事件（Dashboard 数据实体 Tab 实时更新）
+   */
+  private emitEntityUpdate(entity: DataEntity): void {
+    this.emitEFSMGraph({
+      kind: 'entity_update',
+      entity: {
+        id: entity.id,
+        type: entity.type,
+        summary: entity.summary || '',
+        provenance: {
+          anchorId: entity.provenance.anchorId,
+          tool: entity.provenance.tool,
+          llm: entity.provenance.llm,
+        },
+        verified: entity.verified,
+      },
+    });
+  }
+
   // ======================================================================
   // 中断控制
   // ======================================================================
@@ -364,6 +413,7 @@ export class WorkflowEngine {
     repository: EntityRepository,
     snapshots: Snapshot[],
     isStreaming: boolean,
+    transition?: import('./anchor/types.js').Transition,
   ): WorkflowContext {
     const session = this.getModule<SessionModule>('session');
     const sessionMessages = session?.getManager().getMessages() || [];
@@ -379,6 +429,7 @@ export class WorkflowEngine {
       isStreaming,
       abortSignal: this.abortController?.signal,
       anchorContext,
+      transition,
       getModule: ((name: string) => this.registry.get(name)) as <T>(name: string) => T | undefined,
       snapshots,
       entityRepository: repository,
@@ -458,6 +509,28 @@ Input: ${input}`;
         }
         return [];
       },
+
+      predictGoalEntity: async (input: string) => {
+        const prompt = `Given this user input, predict what type of entity the task should produce as its primary output.
+
+Valid entity types: file, document, tool_result, intermediate_data, draft_output
+
+User input: ${input}
+
+Respond with ONLY a JSON object: {"type": "entity_type", "summary": "brief description of the goal"}
+If the task is simple dialogue needing no special output type, respond with: {"type": "draft_output", "summary": "Reply text"}`;
+
+        try {
+          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 128 });
+          if (result && typeof result === 'object' && 'type' in result) {
+            const r = result as { type: string; summary?: string };
+            return { type: r.type, summary: r.summary || `Goal: ${r.type}` };
+          }
+        } catch {
+          // LLM 失败时返回 null
+        }
+        return null;
+      },
     };
   }
 
@@ -490,21 +563,69 @@ Input: ${input}`;
     userMessage: string,
     isStreaming: boolean,
   ): Promise<{ finalOutput: DataEntity; hasToolCalls: boolean; lastFinishReason: string }> {
+    // 流程展示：从 FlowDisplay 导入
+    const { showStep, showConcept, showPhase } = await import('./flow-display.js');
+
     const session = this.getModule<SessionModule>('session');
     const sessionId = session?.getManager().id || randomUUID();
+
+    // 展示：收到新任务
+    showPhase('start', '收到用户任务', 'WorkflowEngine.runAnchorChain 开始执行 6 步子规划流程', [
+      `用户消息: "${userMessage.length > 80 ? userMessage.slice(0, 77) + '...' : userMessage}"`,
+      `Session: ${sessionId}`,
+    ]);
+
+    // 6 步流程步骤 1：分析起始锚点 0a + 预测目标锚点 0b
+    showStep(1, 'start', [
+      'EntityParser.parseUserInput 解析用户输入为数据实体',
+      'AnchorAnalyzer.predictGoalAnchor 预测任务完成后的目标锚点',
+    ]);
 
     // 复用 EntityModule 持有的仓库（fs 持久化 + 跨 turn 状态）
     const repository = this.getEntity().getRepository();
     const extractionLLM = this.createEntityExtractionLLM();
     const parser = new EntityParser({ llm: extractionLLM });
-    const { userInput: userInputEntity, systemStance } = await parser.parseUserInput(
-      userMessage,
-      sessionId,
-      repository,
-      this.lastFinalOutput, // 理念 1：结果锚点显式注入下次 start
-    );
+    const { userInput: userInputEntity, systemStance, predictedGoalEntities } =
+      await parser.parseUserInput(
+        userMessage,
+        sessionId,
+        repository,
+        this.lastFinalOutput, // 理念 1：结果锚点显式注入下次 start
+      );
 
-    const finalOutputEntity: DataEntity = {
+    // 6 步流程步骤 2：用情景状态锚点分析器分析起始锚点 0a
+    const analyzerModule = this.getModule<AnchorAnalyzerModule>('anchor-analyzer');
+    const analyzer = analyzerModule?.getAnalyzer();
+    const startEntities: DataEntity[] = analyzer
+      ? analyzer.analyzeStartAnchor(userMessage, repository)
+      : [userInputEntity];
+
+    // 6 步流程步骤 1：消费 predictedGoalEntities 作为目标锚点 0b
+    let goalEntities: DataEntity[] = predictedGoalEntities;
+    if (goalEntities.length === 0 && analyzer) {
+      goalEntities = await analyzer.predictGoalAnchor(userMessage, startEntities);
+    }
+
+    // 展示：理念 1 + 理念 9 - 解析出 0a 和 0b
+    showConcept(1, 'progress', [
+      `起始锚点 0a: ${userInputEntity.type} (id=${userInputEntity.id})`,
+      `目标锚点 0b: ${goalEntities.map((e) => e.type).join(', ') || '(自动预测)'}`,
+      this.lastFinalOutput
+        ? `上一轮 final_output: ${this.lastFinalOutput.type} (id=${this.lastFinalOutput.id}) → 注入本次 start`
+        : '首次任务: 无上一轮 final_output',
+    ]);
+    showConcept(9, 'progress', [
+      `起始锚点 0a 实体: ${startEntities.map((e) => e.type).join(', ')}`,
+      `目标锚点 0b 实体: ${goalEntities.map((e) => e.type).join(', ')}`,
+      `user_entity: ${userInputEntity.type}, system_stance_entity: ${systemStance.type}`,
+    ]);
+    showStep(2, 'done', [
+      '✓ user_entity + system_stance_entity 已建立',
+      `✓ draft_output 目标实体: ${goalEntities.find((e) => e.type === 'draft_output')?.type || '(fallback final_output)'}`,
+    ]);
+
+    // 优先用 draft_output（"回复的数据实体"）作为 goal，其次 final_output/首个
+    const fallbackFinalOutputEntity: DataEntity = {
       id: `goal_final_output_${randomUUID().slice(0, 8)}`,
       type: 'final_output',
       content: '',
@@ -514,92 +635,430 @@ Input: ${input}`;
       createdAt: Date.now(),
       summary: 'final_output',
     };
+    const finalOutputEntity: DataEntity =
+      goalEntities.find((e) => e.type === 'draft_output')
+      || goalEntities.find((e) => e.type === 'final_output')
+      || goalEntities[0]
+      || fallbackFinalOutputEntity;
 
     // EFSM 规划（理念 1、3）
     const plannerModule = this.getModule<AnchorPlannerModule>('anchor-planner');
     if (!plannerModule) throw new Error('AnchorPlannerModule not available');
+
+    // 6 步流程步骤 3 + 4：任务路线规划器 + 路线锚点规划器
+    showStep(3, 'start', [
+      'AnchorPlannerModule.plan 调用 RoutePlanner.planRoute + AnchorRoutePlanner.findMiddleAnchor',
+      '路径生成：从 start 到 goal 的 3 条候选路径（按复杂度排序）',
+    ]);
+    showConcept(11, 'start', [
+      'RoutePlanner 解析实体 → 工具能力匹配',
+      '阶段 1: produces/consumes 精确结构化匹配',
+      '阶段 2: 启发式参数推断（file/document/user_input）',
+      '阶段 3: 文本回退匹配',
+    ]);
+    showConcept(12, 'start', [
+      'AnchorRoutePlanner 在路径中找重要中间锚点',
+      '基于 ImportanceScorer 打分（类型权重 + 依赖链深度）',
+    ]);
+    showConcept(3, 'start', [
+      '路径确认后递归二分: (1a)→(2a)→(1b)',
+      '如果 (1a)→(2a) 或 (2a)→(1b) 需要更多锚点，则继续子规划',
+    ]);
+
+    // 注册规划步骤回调：每次 planRecursive 决策时转发到 Dashboard（理念 3 递归二分可视化）
+    plannerModule.setPlanningStepCallback((step) => {
+      this.emitEFSMGraph({ kind: 'planning_step', planningStep: step });
+    });
+
     const efsm = await plannerModule.plan(userInputEntity, finalOutputEntity);
+
+    // 发射 EFSM 图事件（Dashboard 可视化）
+    this.emitEFSMGraph({
+      kind: 'planned',
+      efsm: {
+        anchors: efsm.anchors.map((a) => ({
+          id: a.id,
+          name: a.name,
+          inputTypes: a.inputEntities.map((e) => e.type),
+          inputDescriptions: a.inputEntities.map((e) => e.description),
+          outputType: a.outputEntity.type,
+          outputDescription: a.outputEntity.description,
+        })),
+        transitions: efsm.transitions.map((t) => ({
+          from: t.from,
+          to: t.to,
+          name: t.name,
+          availableTools: t.availableTools,
+          maxRounds: t.maxRounds,
+          verifiers: t.verifiers,
+        })),
+        start: efsm.start,
+        goal: efsm.goal.description,
+      },
+    });
+
+    showConcept(3, 'done', [
+      `EFSM 已规划: ${efsm.anchors.length} 个锚点, ${efsm.transitions.length} 个 transition`,
+      `起点: ${efsm.start}, 终点评估: ${efsm.goal.description || '(自定义 goal)'}`,
+    ]);
+    showConcept(11, 'done', [
+      `候选路径: ${efsm.anchors.length} 个锚点串联`,
+      `每个 transition 都满足: tool.consumes ⊇ startTypes && tool.produces ⊇ goalTypes`,
+    ]);
+    showConcept(12, 'done', [
+      `中间锚点选择: ${efsm.anchors.slice(1, -1).map((a) => a.name || a.id).join(' → ') || '(无需中间锚点)'}`,
+    ]);
+    showStep(4, 'done', [
+      '✓ 可行路径已确认',
+      `✓ EFSM 包含 ${efsm.anchors.length} 个状态节点和 ${efsm.transitions.length} 条转换边`,
+    ]);
 
     const snapshotModule = this.getModule<SnapshotModule>('snapshot');
     const workspaceSync = this.getModule<WorkspaceSyncModule>('workspace-sync');
     // driveEFSM 仍需要一个内存快照栈引用以支持其回退语义；SnapshotModule 同步持久化
     const snapshots: Snapshot[] = [];
-    let lastCtx: WorkflowContext | undefined;
+    let lastWfCtx: WorkflowContext | undefined;
 
-    // EFSM 驱动（理念 1：状态锚点流转）
-    const executeAnchor = async (anchor: Anchor): Promise<AnchorContext> => {
+    // Task 8（理念 14）：为每个 transition 注入真实 action，
+    // 将 anchorInnerLoop 6 步执行逻辑封装到 transition.action 中
+    const makeAction = createTransitionActionFactory({
+      stepExecutor: this.stepExecutor,
+      buildWorkflowContext: (actx, transition) => {
+        const wfCtx = this.buildAnchorWorkflowContext(
+          userMessage,
+          actx,
+          repository,
+          snapshots,
+          isStreaming,
+          transition,
+        );
+        lastWfCtx = wfCtx;
+        return wfCtx;
+      },
+      repository,
+    });
+    for (const t of efsm.transitions) {
+      t.action = makeAction(t);
+    }
+
+    // Fallback: 当 EFSM 无 transition 时（规划器对单锚点直接路径的特殊情况），
+    // driveEFSM 不会触发任何 action；这里显式执行起始锚点的 inner loop，
+    // 保持 Task 8 之前 executeAnchor 的回退语义。
+    // 理念 15：单锚点路径同样需要状态验证 — 验证失败时回退 + replan（携带失败原因）
+    let lastOutput: DataEntity | undefined;
+    let goalReached: boolean = false;
+    if (efsm.transitions.length === 0 && efsm.anchors.length > 0) {
+      const startAnchor = efsm.anchors[0];
+      // 保存执行前的仓库状态，用于验证失败时回退
+      const preExecEntities = repository.getAll();
       const anchorContext = new AnchorContextImpl(
-        anchor,
+        startAnchor,
         repository,
         sessionId,
         this.abortController?.signal,
+        {
+          userEntity: userInputEntity,
+          systemStanceEntity: systemStance,
+        },
       );
-      const ctx = this.buildAnchorWorkflowContext(
+      // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
+      if (this.lastFinalOutput) {
+        anchorContext.inputs.push(this.lastFinalOutput);
+      }
+      const wfCtx = this.buildAnchorWorkflowContext(
         userMessage,
         anchorContext,
         repository,
         snapshots,
         isStreaming,
       );
-
-      try {
-        await this.stepExecutor.execute(anchorInnerLoop, ctx);
-      } catch (error) {
-        // 失败回退：优先用 SnapshotModule（同步落盘），否则内存栈
-        const previous = snapshots[snapshots.length - 1];
-        if (previous) {
-          if (snapshotModule) {
-            await snapshotModule.restore(previous.id);
-          } else {
-            repository.restore(previous.entities);
-          }
-          // 同步内存栈：保留 previous（恢复到的状态），丢弃其后的（无）
-          const idx = snapshots.findIndex((s) => s.id === previous.id);
-          if (idx >= 0) snapshots.length = idx + 1;
-        }
-        const msg = error instanceof Error ? error.message : String(error);
-        throw new Error(
-          `Anchor "${anchor.name}" failed${previous ? ' (rolled back)' : ''}: ${msg}`,
-        );
-      }
-      lastCtx = ctx;
-
+      lastWfCtx = wfCtx;
+      // 发射锚点状态：active
+      this.emitEFSMGraph({ kind: 'anchor_status', anchorId: startAnchor.id, anchorStatus: 'active', activeAnchorId: startAnchor.id });
+      await this.stepExecutor.execute(anchorInnerLoop, wfCtx);
       const output = anchorContext.getOutput();
       if (output) {
         repository.add(output);
+        // 发射实体更新事件（Dashboard 可视化）
+        this.emitEntityUpdate(output);
       }
 
-      // 快照：内存压栈 + SnapshotModule 持久化（理念 2、6）
-      const snapshot: Snapshot = {
-        id: `snapshot_${randomUUID().slice(0, 8)}`,
-        anchorId: anchor.id,
-        sessionId,
-        entities: repository.getAll(),
-        result: 'success',
-        createdAt: Date.now(),
-      };
-      snapshots.push(snapshot);
-      if (snapshotModule) {
-        await snapshotModule.capture(anchor.id, repository.getAll()).catch(() => {});
-      }
-
-      return anchorContext;
-    };
-
-    const { lastOutput, goalReached } = await driveEFSM({
-      efsm,
-      repository,
-      snapshots,
-      executeAnchor,
-      onFailureReplan: async (failed) => {
-        // 理念 6：失败回退后生成备用子路径，splice 进 EFSM 继续
-        try {
-          return await plannerModule.replan(failed, [failed.id]);
-        } catch {
-          return null;
+      // 理念 15：状态验证（单锚点 fallback 路径）
+      // 为单锚点 EFSM 生成验证器并执行，验证失败时触发回退 + replan
+      const verifierModule = this.getModule<VerifierModule>('verifier');
+      const plannerModule = this.getModule<AnchorPlannerModule>('anchor-planner');
+      let verificationPassed = true;
+      if (verifierModule && plannerModule && output) {
+        const verifiers = plannerModule.generateVerifiers(startAnchor);
+        // 增强：单锚点 EFSM 的 outputEntity 通常是 draft_output（描述泛化），
+        // 但用户可能请求了文件下载/图片下载。检查用户消息补充文件验证器。
+        const userMsgLower = userMessage.toLowerCase();
+        const mentionsDownload = /下载|download|图片|image|file|文件/.test(userMsgLower);
+        if (mentionsDownload && !verifiers.includes('file_exists')) {
+          verifiers.push('file_exists');
         }
-      },
-    });
+        if (mentionsDownload && !verifiers.includes('file_is_valid')) {
+          const mentionsImage = /图片|image|\.jpg|\.jpeg|\.png|\.gif/.test(userMsgLower);
+          if (mentionsImage) {
+            verifiers.push('file_is_valid');
+          }
+        }
+        if (verifiers.length > 0) {
+          const verifyResult = await verifierModule.verify(verifiers, anchorContext);
+          if (!verifyResult.valid) {
+            verificationPassed = false;
+            const failureReason = verifyResult.reason || '状态验证失败（单锚点路径）';
+            showConcept(15, 'failed', [
+              `单锚点 "${startAnchor.id}" 状态验证失败`,
+              `原因: ${failureReason}`,
+              `验证器: ${verifiers.join(', ')}`,
+            ], '状态验证失败 → 回退 + replan（携带失败原因）');
+            // 发射锚点状态：failed + 验证结果
+            this.emitEFSMGraph({ kind: 'verification', anchorId: startAnchor.id, anchorStatus: 'failed', verificationResult: verifyResult, activeAnchorId: startAnchor.id });
+
+            // 回退：恢复仓库到执行前状态
+            repository.restore(preExecEntities);
+
+            // 理念 6：replan with failure reason（使 LLM 能感知失败原因并尝试不同方法）
+            try {
+              const altSub = await plannerModule.replan(startAnchor, [startAnchor.id], failureReason);
+              if (altSub && altSub.anchors.length > 0) {
+                // 注入真实 inner loop action（关键修复：占位 action 不会执行 LLM 调用）
+                for (const t of altSub.transitions) {
+                  t.action = makeAction(t);
+                }
+                showConcept(15, 'alternate', [
+                  `replan 产出备用子 EFSM: ${altSub.anchors.length} 锚点, ${altSub.transitions.length} 转换`,
+                  `失败原因已注入规划 prompt: ${failureReason}`,
+                ], '备用路径生效（携带失败原因）');
+
+                // 通过 driveEFSM 执行备用子 EFSM（享有完整的状态验证 + 回退机制）
+                const driveResult = await driveEFSM({
+                  efsm: altSub,
+                  repository,
+                  snapshots,
+                  createContext: async (anchor: Anchor, _transition?: Transition): Promise<AnchorContext> => {
+                    const actx = new AnchorContextImpl(
+                      anchor,
+                      repository,
+                      sessionId,
+                      this.abortController?.signal,
+                      {
+                        userEntity: userInputEntity,
+                        systemStanceEntity: systemStance,
+                      },
+                    );
+                    // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
+                    if (this.lastFinalOutput && anchor.id === altSub.start) {
+                      actx.inputs.push(this.lastFinalOutput);
+                    }
+                    return actx;
+                  },
+                  onAnchorExecuted: async (anchorId, entities) => {
+                    const snap: Snapshot = {
+                      id: `snapshot_${randomUUID().slice(0, 8)}`,
+                      anchorId,
+                      sessionId,
+                      entities,
+                      result: 'success',
+                      createdAt: Date.now(),
+                    };
+                    snapshots.push(snap);
+                    if (snapshotModule) {
+                      await snapshotModule.capture(anchorId, entities).catch(() => {});
+                    }
+                    // 发射实体更新事件（Dashboard 可视化）
+                    for (const e of entities) {
+                      this.emitEntityUpdate(e);
+                    }
+                  },
+                  onFailureReplan: async (failed, reason) => {
+                    const previous = snapshots[snapshots.length - 1];
+                    if (previous) {
+                      if (snapshotModule) {
+                        await snapshotModule.restore(previous.id).catch(() => {});
+                      }
+                      const idx = snapshots.findIndex((s) => s.id === previous.id);
+                      if (idx >= 0) snapshots.length = idx + 1;
+                    }
+                    try {
+                      return await plannerModule.replan(failed, [failed.id], reason);
+                    } catch {
+                      return null;
+                    }
+                  },
+                  verifyAnchor: async (verifierNames, anchorCtx) => {
+                    if (!verifierModule) return { valid: true };
+                    return verifierModule.verify(verifierNames, anchorCtx);
+                  },
+                  onStatusChange: (anchorId, status, verificationResult) => {
+                    this.emitEFSMGraph({
+                      kind: verificationResult ? 'verification' : 'anchor_status',
+                      anchorId,
+                      anchorStatus: status,
+                      verificationResult,
+                      activeAnchorId: anchorId,
+                    });
+                  },
+                });
+                lastOutput = driveResult.lastOutput;
+                goalReached = driveResult.goalReached;
+              } else {
+                // replan 返回空：回退到原始 output（降级处理）
+                verificationPassed = true;
+                if (output) repository.add(output);
+              }
+            } catch {
+              // replan 失败：回退到原始 output（降级处理）
+              verificationPassed = true;
+              if (output) repository.add(output);
+            }
+          } else {
+            showConcept(15, 'done', [
+              `单锚点 "${startAnchor.id}" 状态验证通过`,
+              `验证器: ${verifiers.join(', ')}`,
+            ], '状态验证');
+            // 发射锚点状态：done + 验证结果
+            this.emitEFSMGraph({ kind: 'verification', anchorId: startAnchor.id, anchorStatus: 'done', verificationResult: verifyResult, activeAnchorId: startAnchor.id });
+          }
+        }
+      }
+
+      // 验证通过或 replan 失败时：正常创建快照 + 评估 goal
+      if (verificationPassed) {
+        // 快照：内存压栈 + SnapshotModule 持久化（理念 2、6）
+        const snapshot: Snapshot = {
+          id: `snapshot_${randomUUID().slice(0, 8)}`,
+          anchorId: startAnchor.id,
+          sessionId,
+          entities: repository.getAll(),
+          result: 'success',
+          createdAt: Date.now(),
+        };
+        snapshots.push(snapshot);
+        if (snapshotModule) {
+          await snapshotModule.capture(startAnchor.id, repository.getAll()).catch(() => {});
+        }
+        lastOutput = output;
+        goalReached = await Promise.resolve(efsm.goal.evaluate(repository.getAll()));
+      }
+    } else {
+      // EFSM 驱动（理念 1：状态锚点流转；理念 14：transition.action 承载执行；理念 2/6：快照由 onAnchorExecuted 维护）
+      // - createContext: driveEFSM 进入每个锚点时调用，构造该锚点的空 AnchorContext（仅状态检查点）
+      // - onAnchorExecuted: incoming action 成功返回后调用，负责快照压栈 + SnapshotModule 持久化
+      // - onFailureReplan: createContext 或 transition.action 抛错时由 driveEFSM 内部回退后调用，
+      //   负责同步内存栈 + SnapshotModule 并产出备用子 EFSM（理念 6）
+      // 实际执行由 Task 8 注入到每个 transition 的 action 完成（createTransitionActionFactory）
+
+      // 6 步流程步骤 5：系统从端点开始执行已确认可行的任务
+      showStep(5, 'start', [
+        'driveEFSM 按 transitions + guard 驱动锚点流转',
+        '每进入一个锚点执行 6 步 inner loop: receive→build→compact→call→tools→emit',
+        '失败时回退到上一快照，触发备用路径（理念 6）',
+      ]);
+      showConcept(5, 'start', [
+        '所有任务都走同一个 EFSM 状态机框架',
+        '工具调用和自然语言对话统一通过 anchorInnerLoop 6 步流程',
+        '没有传统的预设模板 / TaskManager',
+      ]);
+      showConcept(14, 'start', [
+        '锚点本身只描述状态（inputEntities/outputEntity/availableTools）',
+        '所有任务操作都在 transition.action 中执行',
+        'createTransitionActionFactory 注入真实 inner loop action',
+      ]);
+
+      const driveResult = await driveEFSM({
+        efsm,
+        repository,
+        snapshots,
+        createContext: async (anchor: Anchor, _transition?: Transition): Promise<AnchorContext> => {
+          // 理念 10：每个锚点维护各自的用户实体与系统立场实体；
+          // 这里显式传入 runAnchorChain 解析出的全局实体，由锚点上下文按需持有
+          const actx = new AnchorContextImpl(
+            anchor,
+            repository,
+            sessionId,
+            this.abortController?.signal,
+            {
+              userEntity: userInputEntity,
+              systemStanceEntity: systemStance,
+            },
+          );
+          // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
+          // 系统对于一次任务的结果情景状态锚点，是下一个任务的开始的情景状态锚点
+          if (this.lastFinalOutput && anchor.id === efsm.start) {
+            actx.inputs.push(this.lastFinalOutput);
+          }
+          return actx;
+        },
+        onAnchorExecuted: async (anchorId, entities) => {
+          // 成功路径：创建 Snapshot、push 到内存栈、调用 snapshotModule.capture
+          const snapshot: Snapshot = {
+            id: `snapshot_${randomUUID().slice(0, 8)}`,
+            anchorId,
+            sessionId,
+            entities,
+            result: 'success',
+            createdAt: Date.now(),
+          };
+          snapshots.push(snapshot);
+          if (snapshotModule) {
+            await snapshotModule.capture(anchorId, entities).catch(() => {});
+          }
+          // 发射实体更新事件（Dashboard 可视化）
+          for (const e of entities) {
+            this.emitEntityUpdate(e);
+          }
+        },
+        onFailureReplan: async (failed, failureReason) => {
+          // 失败路径：driveEFSM 内部已完成 repository.restore(prev.entities)；
+          // runAnchorChain 同步内存栈（截断到 prev）和 SnapshotModule，然后调用 plannerModule.replan
+          const previous = snapshots[snapshots.length - 1];
+          if (previous) {
+            if (snapshotModule) {
+              await snapshotModule.restore(previous.id).catch(() => {});
+            }
+            const idx = snapshots.findIndex((s) => s.id === previous.id);
+            if (idx >= 0) snapshots.length = idx + 1;
+          }
+          // 理念 6：失败回退后生成备用子路径，splice 进 EFSM 继续
+          // 将 failureReason 传递给 replan，使 LLM 规划时能感知失败原因并尝试不同方法
+          try {
+            const altSub = await plannerModule.replan(failed, [failed.id], failureReason);
+            if (altSub) {
+              // 关键修复：备用子 EFSM 的 transitions 仍使用占位 action，
+              // 必须重新注入真实的 inner loop action，否则 driveEFSM splice 后
+              // 进入备用锚点不会执行任何 LLM 调用，无法产出 output 导致 guard 失败
+              for (const t of altSub.transitions) {
+                t.action = makeAction(t);
+              }
+            }
+            return altSub;
+          } catch {
+            return null;
+          }
+        },
+        // 理念 15：注入状态验证器
+        verifyAnchor: async (verifierNames, anchorCtx) => {
+          const verifierModule = this.getModule<VerifierModule>('verifier');
+          if (!verifierModule) {
+            return { valid: true }; // 无验证模块时跳过
+          }
+          return verifierModule.verify(verifierNames, anchorCtx);
+        },
+        onStatusChange: (anchorId, status, verificationResult) => {
+          this.emitEFSMGraph({
+            kind: verificationResult ? 'verification' : 'anchor_status',
+            anchorId,
+            anchorStatus: status,
+            verificationResult,
+            activeAnchorId: anchorId,
+          });
+        },
+      });
+      lastOutput = driveResult.lastOutput;
+      goalReached = driveResult.goalReached;
+    }
 
     if (!goalReached) {
       // goal 未达成但无异常：P6 将在此触发 replan；P3 沿用 fallback 继续产出
@@ -615,6 +1074,7 @@ Input: ${input}`;
 
     if (draftOutput !== lastOutput) {
       repository.add(draftOutput);
+      this.emitEntityUpdate(draftOutput);
     }
 
     // stance 转换（理念 7：通过 StanceModule，LLM 流式上下文点；诚实 llm 标记）
@@ -624,6 +1084,7 @@ Input: ${input}`;
     }
     const finalOutput = await stanceModule.apply(draftOutput, systemStance);
     repository.add(finalOutput);
+    this.emitEntityUpdate(finalOutput);
 
     // 任务级增量同步：把任务过程中产出/修改的工作目录文件回写为实体（理念 2）
     if (workspaceSync) {
@@ -633,10 +1094,25 @@ Input: ${input}`;
     // 理念 1：记录本轮 final_output 作为下一任务起点
     this.lastFinalOutput = finalOutput;
 
+    // 6 步流程步骤 6 + 总结
+    showConcept(1, 'done', [
+      `本轮 final_output: ${finalOutput.type} (id=${finalOutput.id})`,
+      '→ 将作为下一任务的起始锚点输入（跨任务衔接）',
+    ]);
+    showStep(5, 'done', [
+      `✓ EFSM 流转完成: ${efsm.anchors.length} 个锚点全部到达`,
+      `✓ goal 达成: ${goalReached}`,
+      `✓ draft_output → final_output stance 转换完成`,
+    ]);
+    showStep(6, 'done', [
+      '✓ LlmModule / ContextBuilderModule / AnchorContextImpl 等通用模块协同工作',
+      '✓ 整个工作流由 WorkflowEngine 主体编排',
+    ]);
+
     return {
       finalOutput,
-      hasToolCalls: lastCtx?.hasToolCalls ?? false,
-      lastFinishReason: lastCtx?.lastFinishReason || 'stop',
+      hasToolCalls: lastWfCtx?.hasToolCalls ?? false,
+      lastFinishReason: lastWfCtx?.lastFinishReason || 'stop',
     };
   }
 

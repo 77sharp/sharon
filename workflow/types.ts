@@ -7,6 +7,7 @@
 import type { Message } from '../src/types/api.js';
 import type { SessionMessage } from '../src/types/agent.js';
 import type { AnchorContext, EntityRepository, Snapshot } from '../src/core/anchor/types.js';
+import type { Transition } from '../src/core/anchor/types.js';
 
 /**
  * 步骤执行结果联合类型
@@ -72,6 +73,9 @@ export interface WorkflowContext {
 
   /** 当前锚点上下文，单锚点子工作流使用 */
   anchorContext?: AnchorContext;
+
+  /** 当前转换（理念 14：Transition 承载任务操作字段 promptTemplate/availableTools 等） */
+  transition?: Transition;
 
   /** 快照列表，用于 rollback 恢复状态 */
   snapshots: Snapshot[];

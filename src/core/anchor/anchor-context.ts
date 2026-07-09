@@ -27,6 +27,17 @@ export function createDataEntity(options: {
   };
 }
 
+/** AnchorContextImpl 构造选项（理念 10：每个锚点的基本数据实体维护） */
+export interface AnchorContextImplOptions {
+  /** 该锚点对应的用户实体（可选，未提供则自动查找/创建） */
+  userEntity?: DataEntity;
+  /** 该锚点对应的系统立场实体（可选，未提供则自动查找/创建） */
+  systemStanceEntity?: DataEntity;
+}
+
+/** 默认系统立场内容（与 EntityParser 一致） */
+const DEFAULT_SYSTEM_STANCE_CONTENT = { tone: 'friendly' };
+
 /** 锚点上下文实现 */
 export class AnchorContextImpl implements AnchorContext {
   anchor: Anchor;
@@ -35,18 +46,84 @@ export class AnchorContextImpl implements AnchorContext {
   inputs: DataEntity[];
   intermediate: DataEntity[] = [];
   output?: DataEntity;
+  /** 该锚点对应的用户实体（理念 10） */
+  userEntity: DataEntity;
+  /** 该锚点对应的系统立场实体（理念 10） */
+  systemStanceEntity: DataEntity;
   roundCount: number = 0;
   abortSignal?: AbortSignal;
 
   private repository: EntityRepository;
 
-  constructor(anchor: Anchor, repository: EntityRepository, sessionId: string, abortSignal?: AbortSignal) {
+  constructor(
+    anchor: Anchor,
+    repository: EntityRepository,
+    sessionId: string,
+    abortSignal?: AbortSignal,
+    options?: AnchorContextImplOptions,
+  ) {
     this.anchor = anchor;
     this.repository = repository;
     this.sessionId = sessionId;
     this.abortSignal = abortSignal;
+
+    // 理念 10：每个锚点维护各自的用户实体与系统立场实体
+    // 先解析（可能向仓库补充默认实体），再快照 entities，保证 entities 一致
+    this.userEntity = this.resolveUserEntity(repository, options?.userEntity);
+    this.systemStanceEntity = this.resolveSystemStanceEntity(
+      repository,
+      sessionId,
+      options?.systemStanceEntity,
+    );
+
     this.entities = repository.getAll();
     this.inputs = this.filterInputs();
+  }
+
+  /**
+   * 解析该锚点的用户实体：
+   * 1. 调用方显式提供则直接使用
+   * 2. 否则从仓库中查找已存在的 user_input 实体
+   * 3. 仓库中也没有时创建一个默认用户实体并加入仓库
+   */
+  private resolveUserEntity(repository: EntityRepository, provided?: DataEntity): DataEntity {
+    if (provided) return provided;
+    const existing = repository.findByType('user_input');
+    if (existing.length > 0) return existing[existing.length - 1];
+    const created = createDataEntity({
+      type: 'user_input',
+      content: '',
+      provenance: { anchorId: this.anchor.id, llm: false },
+      verified: true,
+      summary: `Default user_input for anchor ${this.anchor.id}`,
+    });
+    repository.add(created);
+    return created;
+  }
+
+  /**
+   * 解析该锚点的系统立场实体：
+   * 1. 调用方显式提供则直接使用
+   * 2. 否则从仓库中查找已存在的 system_stance 实体
+   * 3. 仓库中也没有时创建一个默认系统立场实体并加入仓库
+   */
+  private resolveSystemStanceEntity(
+    repository: EntityRepository,
+    sessionId: string,
+    provided?: DataEntity,
+  ): DataEntity {
+    if (provided) return provided;
+    const existing = repository.findByType('system_stance');
+    if (existing.length > 0) return existing[existing.length - 1];
+    const created = createDataEntity({
+      type: 'system_stance',
+      content: DEFAULT_SYSTEM_STANCE_CONTENT,
+      provenance: { anchorId: this.anchor.id, llm: false },
+      verified: true,
+      summary: `System stance for session ${sessionId}`,
+    });
+    repository.add(created);
+    return created;
   }
 
   /** 按 anchor.inputEntities 从仓库筛选输入实体 */

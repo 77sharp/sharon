@@ -122,4 +122,49 @@ describe('ToolRegistrarModule', () => {
     const res = await tools.execute('rejected_tool', {});
     expect(res.success).toBe(false);
   });
+
+  // === v1.2 扩展 — 语义级工具能力建模：描述能力推断 ===
+
+  it('describeCapabilities infers produces from tool name "to" pattern', async () => {
+    const { tools, registrar } = await makeSetup();
+    tools.register({
+      name: 'docx_to_xml',
+      description: 'Convert a docx file to xml',
+      parameters: { path: { type: 'string' } },
+      async execute(): Promise<ToolResult> { return { success: true, data: null }; },
+    });
+    const caps = registrar.describeCapabilities();
+    const cap = caps.find((c) => c.name === 'docx_to_xml');
+    expect(cap?.produces).toEqual(['xml']);
+  });
+
+  it('describeCapabilities infers consumes from parameter names', async () => {
+    const { tools, registrar } = await makeSetup();
+    tools.register({
+      name: 'pdf_summarizer',
+      description: 'Summarize a PDF',
+      parameters: { file: { type: 'string' }, query: { type: 'string' } },
+      async execute(): Promise<ToolResult> { return { success: true, data: null }; },
+    });
+    const caps = registrar.describeCapabilities();
+    const cap = caps.find((c) => c.name === 'pdf_summarizer');
+    expect(cap?.consumes).toContain('file');
+    expect(cap?.consumes).toContain('user_input'); // query → user_input
+  });
+
+  it('describeCapabilities prefers explicit produces/consumes over inference', async () => {
+    const { tools, registrar } = await makeSetup();
+    tools.register({
+      name: 'explicit_tool',
+      description: 'Has explicit produces',
+      parameters: {},
+      async execute(): Promise<ToolResult> { return { success: true, data: null }; },
+      produces: ['final_output'],
+      consumes: ['user_input'],
+    });
+    const caps = registrar.describeCapabilities();
+    const cap = caps.find((c) => c.name === 'explicit_tool');
+    expect(cap?.produces).toEqual(['final_output']);
+    expect(cap?.consumes).toEqual(['user_input']);
+  });
 });

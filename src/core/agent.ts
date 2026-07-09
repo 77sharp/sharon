@@ -12,6 +12,7 @@ import type { AgentConfig, AgentEventHandler } from '../types/index.js';
 import type { CompactionResult, CompactionConfig, TokenEstimate } from '../types/compaction.js';
 import type { Message } from '../types/api.js';
 import { WorkflowEngine } from './workflow-engine.js';
+import { DashboardServer, isDashboardEnabled } from './dashboard-server.js';
 import {
   ToolModule,
   SessionModule,
@@ -31,6 +32,7 @@ import type { SessionManager } from './session-manager.js';
  */
 export class Agent {
   private engine: WorkflowEngine;
+  private dashboard: DashboardServer | null = null;
 
   /** 方式一：传入 WorkflowEngine（推荐，cli 使用） */
   constructor(engine: WorkflowEngine);
@@ -46,6 +48,12 @@ export class Agent {
   /** 异步初始化（委托引擎） */
   async initialize(): Promise<void> {
     await this.engine.initialize();
+    // 启动 Dashboard（环境变量 SHARON_DASHBOARD=on 时启用）
+    if (isDashboardEnabled()) {
+      this.dashboard = new DashboardServer();
+      this.dashboard.start();
+      this.engine.onEvent(this.dashboard.handleEvent);
+    }
   }
 
   /** 获取底层工作流引擎 */

@@ -13,6 +13,8 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DataEntity, DataEntityType, EntityRepository } from './types.js';
+import { AnchorAnalyzer } from './anchor-analyzer.js';
+import type { GoalPredictionLLM } from './anchor-analyzer.js';
 
 /** 实体解析器选项 */
 export interface EntityParserOptions {
@@ -34,6 +36,11 @@ export interface EntityExtractionLLM {
     content: unknown;
     summary?: string;
   }>>;
+  /**
+   * 可选：LLM 推断任务目标实体类型（理念 7 增强）
+   * 当 AnchorAnalyzer 关键词匹配失败时调用
+   */
+  predictGoalEntity?(input: string): Promise<{ type: string; summary: string } | null>;
 }
 
 /** 解析结果 */
@@ -46,6 +53,8 @@ export interface ParseUserInputResult {
   inferredGoal?: DataEntity;
   /** 上一轮 final_output（理念 1：结果锚点显式注入下次 start） */
   previousFinalOutput?: DataEntity;
+  /** 目标锚点预测的实体列表（来自 AnchorAnalyzer.predictGoalAnchor） */
+  predictedGoalEntities: DataEntity[];
 }
 
 /** 常见文件扩展名 */
@@ -63,10 +72,17 @@ function isValidExtension(ext: string): boolean {
 export class EntityParser {
   private defaultStance: unknown;
   private llm?: EntityExtractionLLM;
+  private anchorAnalyzer: AnchorAnalyzer;
 
   constructor(options?: EntityParserOptions) {
     this.defaultStance = options?.systemStance ?? { tone: 'friendly' };
     this.llm = options?.llm;
+    // 将 EntityExtractionLLM.predictGoalEntity 适配为 GoalPredictionLLM
+    const goalLLM: GoalPredictionLLM | undefined =
+      options?.llm?.predictGoalEntity
+        ? { predictGoalEntity: options.llm.predictGoalEntity!.bind(options.llm) }
+        : undefined;
+    this.anchorAnalyzer = new AnchorAnalyzer(goalLLM);
   }
 
   /**
@@ -155,7 +171,10 @@ export class EntityParser {
       }
     }
 
-    return { userInput, systemStance, inferredGoal, previousFinalOutput };
+    // 预测目标锚点实体（理念 9：锚点有限状态机目标锚点预测）
+    const predictedGoalEntities = await this.anchorAnalyzer.predictGoalAnchor(input, repository.getAll());
+
+    return { userInput, systemStance, inferredGoal, previousFinalOutput, predictedGoalEntities };
   }
 
   /**

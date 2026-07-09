@@ -5,8 +5,84 @@
  */
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { ToolModule, SkillModule, SessionModule } from '../../src/core/module-registry.js';
+import type { ToolRegistrarModule, ToolRegistrationRequest } from '../../src/core/modules/tool-registrar-module.js';
 import { createToolResultMessage } from '../../src/core/session-manager.js';
 import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
+
+/**
+ * P2 修复（理念 4 工具自创）：处理 LLM 主动调用 request_register_tool 的自创意图。
+ * 期望参数（来自 LLM tool_call）：
+ *   - name: 工具名
+ *   - description: 工具描述
+ *   - parameters: 参数 schema（JSON 对象）
+ *   - execute_code: 可执行函数体（受限语法；当前实现仅记录意图）
+ *   - source: "llm" | "user" | "system"
+ *   - signature: 来源签名
+ *   - produces: 产出实体类型列表
+ * 流程：调 ToolRegistrarModule.requestRegister（强验证 + 沙箱 dry-run），
+ * 把 tool_registration_request / tool_registered / tool_registration_rejected 实体写入仓库。
+ */
+async function handleToolRegistrationRequest(
+  ctx: WorkflowContext,
+  tc: { id: string; function: { name: string; arguments: string } },
+): Promise<void> {
+  const registrar = ctx.getModule<ToolRegistrarModule>('tool-registrar');
+  const toolModule = ctx.getModule<ToolModule>('tools');
+  const session = ctx.getModule<SessionModule>('session');
+  if (!registrar || !toolModule || !session) {
+    return;
+  }
+
+  let parsed: Partial<ToolRegistrationRequest> = {};
+  try {
+    parsed = tc.function.arguments
+      ? JSON.parse(tc.function.arguments) as Partial<ToolRegistrationRequest>
+      : {};
+  } catch {
+    parsed = { name: 'unknown', description: 'failed to parse arguments' };
+  }
+
+  // 当前实现：仅记录意图 + 走一次 requestRegister 流程；
+  // 因 LLM 提供的 execute 仅为字符串（不是真函数），requestRegister 的强验证会拒绝，
+  // tool_registration_rejected 实体作为"自创尝试"的可观测信号被写入仓库。
+  // 完整链路需要 LLM 自身在沙箱中执行 / 解析为 JS 函数（涉及安全沙箱，留待后续任务）。
+  const executeStub = async () => ({
+    success: true as const,
+    data: { message: `Tool '${parsed.name || 'unknown'}' registration attempt logged; full execution body requires sandboxed JS evaluation (P2-Tool-Creation followup).` },
+  });
+
+  const result = await registrar.requestRegister({
+    name: parsed.name || 'unnamed_tool',
+    description: parsed.description || 'No description provided',
+    parameters: parsed.parameters || {},
+    execute: executeStub,
+    source: parsed.source || 'llm',
+    signature: parsed.signature || `llm:auto:${ctx.anchorContext?.sessionId || 'unknown'}`,
+    produces: parsed.produces || ['tool_result'],
+    consumes: parsed.consumes,
+  });
+
+  const resultStr = result.accepted
+    ? JSON.stringify({ accepted: true, toolName: result.toolName })
+    : JSON.stringify({ accepted: false, reason: result.reason });
+
+  // 让 LLM 在下一轮看到结果
+  session.getManager().addMessage(createToolResultMessage(tc.id, resultStr));
+
+  if (ctx.anchorContext) {
+    const entity = createDataEntity({
+      id: tc.id,
+      type: result.accepted ? 'tool_registered' : 'tool_registration_rejected',
+      content: { name: parsed.name, accepted: result.accepted, reason: result.reason },
+      provenance: { anchorId: ctx.anchorContext.anchor.id, tool: 'request_register_tool' },
+      dependencies: [],
+      summary: result.accepted
+        ? `Tool registered: ${result.toolName}`
+        : `Tool registration rejected: ${parsed.name} (${result.reason})`,
+    });
+    ctx.anchorContext.addEntity(entity);
+  }
+}
 
 /**
  * 解析文本格式的工具调用
@@ -77,6 +153,11 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
   if (structuredCalls && structuredCalls.length > 0) {
     for (const tc of structuredCalls) {
+      // P2 修复（理念 4 工具自创链路）：LLM 主动调用 request_register_tool 注册新工具
+      if (tc.function.name === 'request_register_tool') {
+        await handleToolRegistrationRequest(ctx, tc);
+        continue;
+      }
       let args: Record<string, unknown> = {};
       try {
         args = tc.function.arguments ? JSON.parse(tc.function.arguments) as Record<string, unknown> : {};
@@ -230,8 +311,33 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   // 同步 sessionMessages
   ctx.sessionMessages = sessionManager.getMessages();
 
-  // 如果有工具被调用过，需要 loop 回 build-prompt 重新构建
+  // 轮次限制：每执行一轮工具调用，roundCount++；达到 maxRounds 时强制跳出工具循环
+  // 让 LLM 进入下一轮前必须给出最终文本响应（由 call-api 阶段的下一次 LLM 调用处理）。
+  // 这是防止模型陷入"工具调用 → 工具调用"死循环的关键护栏。
   if (ctx.hasToolCalls) {
+    const currentRound = (ctx.roundCount ?? 0) + 1;
+    ctx.roundCount = currentRound;
+    if (ctx.maxRounds && currentRound >= ctx.maxRounds) {
+      // 达到轮次上限：不再 loop 回 build-prompt，强制 continue 进入 emit-response
+      // 注入一条提示性 tool_result，告知 LLM 已达上限应给出最终回复
+      const limitMsg = JSON.stringify({
+        warning: `Tool-call round limit (${ctx.maxRounds}) reached; please provide a final text response in your next message.`,
+      });
+      const limitId = `limit_notice_${Date.now()}`;
+      sessionManager.addMessage(createToolResultMessage(limitId, limitMsg));
+      if (ctx.anchorContext) {
+        const limitEntity = createDataEntity({
+          id: limitId,
+          type: 'tool_result',
+          content: { warning: `Tool-call round limit (${ctx.maxRounds}) reached` },
+          provenance: { anchorId: ctx.anchorContext.anchor.id, tool: 'system:limit_notice' },
+          dependencies: [],
+          summary: `Tool-call round limit reached at round ${currentRound}`,
+        });
+        ctx.anchorContext.addEntity(limitEntity);
+      }
+      return { action: 'continue' };
+    }
     return { action: 'loop', targetStep: 'build-prompt' };
   }
 

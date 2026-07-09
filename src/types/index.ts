@@ -31,5 +31,9 @@ export type {
   AgentConfig,
   AgentEventType,
   AgentEvent,
-  AgentEventHandler
+  AgentEventHandler,
+  FlowStepEventData,
+  StreamDeltaEventData,
+  StreamEndEventData,
+  EFSMGraphEventData
 } from './agent.js';

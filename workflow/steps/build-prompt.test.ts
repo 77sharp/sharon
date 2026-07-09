@@ -35,11 +35,23 @@ function createContext(options: {
         anchor: {
           id: 'anchor-1',
           name: 'test anchor',
-          availableTools: ['read_file'],
         },
         getInputEntities: () => [] as DataEntity[],
         getIntermediateEntities: () => [] as DataEntity[],
       } as unknown as AnchorContext)
+    : undefined;
+
+  const transition = options.withAnchorContext !== false
+    ? {
+        from: '',
+        to: 'anchor-1',
+        name: '->anchor-1',
+        action: async (ctx: any) => ctx,
+        promptTemplate: 'Transform input into final_output.',
+        availableTools: ['read_file'],
+        maxRounds: 5,
+        verifiers: [],
+      }
     : undefined;
 
   return {
@@ -53,6 +65,7 @@ function createContext(options: {
     isStreaming: false,
     abortSignal: undefined,
     anchorContext,
+    transition,
     snapshots: [],
     entityRepository: undefined,
     getModule: ((name: string) => modules.get(name)) as WorkflowContext['getModule'],
@@ -89,6 +102,7 @@ describe('buildPrompt', () => {
     const contextBuilder = ctx.getModule<import('../../src/core/modules/context-builder-module.js').ContextBuilderModule>('context');
     expect(contextBuilder!.buildForAnchor).toHaveBeenCalledWith(
       expect.objectContaining({
+        transition: expect.objectContaining({ to: 'anchor-1' }),
         anchor: expect.objectContaining({ id: 'anchor-1' }),
         tokenBudget: 2048,
       }),

@@ -80,7 +80,7 @@ function createModule(llm: LlmModule, tools: { name: string; description: string
 }
 
 describe('AnchorPlannerModule', () => {
-  it('returns EFSMDefinition with single anchor for direct transformation', async () => {
+  it('returns EFSMDefinition with two anchors for direct transformation (理念5: 状态流转)', async () => {
     const llm = createLlmMock('[]');
     const mod = createModule(llm, [
       { name: 'generate_final_output', description: 'Generate final_output from user_input' },
@@ -91,12 +91,15 @@ describe('AnchorPlannerModule', () => {
 
     const efsm = await mod.plan(start, goal);
 
-    expect(efsm.anchors).toHaveLength(1);
+    // 理念 5：单锚点拆分为起始锚点(1a) + 结果锚点(1b)，保证状态流转
+    expect(efsm.anchors).toHaveLength(2);
     expect(efsm.start).toBe(efsm.anchors[0].id);
-    expect(efsm.transitions).toHaveLength(0);
+    expect(efsm.transitions).toHaveLength(1);
+    expect(efsm.transitions[0].from).toBe(efsm.anchors[0].id);
+    expect(efsm.transitions[0].to).toBe(efsm.anchors[1].id);
     expect(efsm.goal).toBeDefined();
     expect(typeof efsm.goal.evaluate).toBe('function');
-    // goal 在终端锚点产出 output 后应满足
+    // goal 检查起始锚点(1a)的 output（inner loop 在 1a 执行并产出 draft_output）
     const out: DataEntity = {
       id: 'o1',
       type: 'draft_output',
@@ -111,8 +114,10 @@ describe('AnchorPlannerModule', () => {
   });
 
   it('returns multi-anchor EFSM with transitions linking anchors', async () => {
+    // 适配双规划器流程：中间实体需通过 ImportanceScorer 阈值（0.4）。
+    // tool_result（0.5）可过阈；intermediate_data（0.3）会被过滤后回退到内禀能力。
     const llm = createLlmMock(
-      '[{"type":"intermediate_data","description":"xml_doc"}]',
+      '[{"type":"tool_result","description":"xml_doc"}]',
     );
     const mod = createModule(llm, [
       { name: 'docx_to_xml', description: 'Convert a docx_file into an xml_doc representation' },
@@ -145,10 +150,6 @@ describe('AnchorPlannerModule', () => {
       name: 'failed',
       inputEntities: [{ type: 'user_input', mustExist: true, description: 'user input' }],
       outputEntity: { type: 'final_output', mustExist: false, description: 'final output' },
-      promptTemplate: '',
-      availableTools: [],
-      maxRounds: 5,
-      verifiers: [],
     };
     const altSub = await mod.replan(failedAnchor as never, [failedAnchor.id]);
     expect(altSub.anchors.length).toBeGreaterThanOrEqual(1);

@@ -10,7 +10,7 @@ import type {
   PromptModule, MemoryModule, SkillModule
 } from '../../src/core/module-registry.js';
 import type { ContextBuilderModule } from '../../src/core/modules/context-builder-module.js';
-import type { DataEntity } from '../../src/core/anchor/types.js';
+import type { DataEntity, Transition } from '../../src/core/anchor/types.js';
 
 export async function buildPrompt(ctx: WorkflowContext): Promise<StepResult> {
   const prompt = ctx.getModule<PromptModule>('prompt');
@@ -28,15 +28,31 @@ export async function buildPrompt(ctx: WorkflowContext): Promise<StepResult> {
     return { action: 'break', data: { error: 'ContextBuilderModule not found' } };
   }
 
+  // 理念 14：Transition 承载任务操作字段，若无则使用默认值
+  const transition: Transition = ctx.transition ?? {
+    from: '',
+    to: ctx.anchorContext.anchor.id,
+    name: `->${ctx.anchorContext.anchor.id}`,
+    action: async (actx) => actx,
+    promptTemplate: `Transform input into ${ctx.anchorContext.anchor.outputEntity.type}.`,
+    availableTools: [],
+    maxRounds: 5,
+    verifiers: [],
+  };
+
+  // 理念 10：每个锚点拥有各自的用户实体与系统立场实体，将其纳入上下文构建
   const entities: DataEntity[] = [
+    ctx.anchorContext.userEntity,
     ...ctx.anchorContext.getInputEntities(),
     ...ctx.anchorContext.getIntermediateEntities(),
   ];
   const tokenBudget = ctx.contextWindowSize ?? 2048;
   const built = await contextBuilder.buildForAnchor({
+    transition,
     anchor: ctx.anchorContext.anchor,
     entities,
     tokenBudget,
+    systemStance: ctx.anchorContext.systemStanceEntity,
     basePrompt: ctx.basePrompt,
     model: ctx.model,
     workspaceDir: ctx.workspaceDir,
@@ -60,5 +76,16 @@ export async function buildPrompt(ctx: WorkflowContext): Promise<StepResult> {
   ctx.messages.length = 0;
   ctx.messages.push({ role: 'system', content: parts.join('\n\n') });
   ctx.messages.push(...built.messages);
+
+  // 防止 prefill 错误：llama.cpp 的 enable_thinking 不允许消息列表最后一条是 assistant
+  // 如果最后一条是 assistant/tool 消息，追加一条 user 消息引导 LLM 继续生成
+  const lastMsg = ctx.messages[ctx.messages.length - 1];
+  if (lastMsg && (lastMsg.role === 'assistant' || lastMsg.role === 'tool')) {
+    ctx.messages.push({
+      role: 'user',
+      content: '请根据以上上下文继续执行当前任务。',
+    });
+  }
+
   return { action: 'continue' };
 }

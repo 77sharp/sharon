@@ -8,7 +8,7 @@
  */
 
 import { Agent } from '../core/agent.js';
-import type { AgentEvent } from '../types/index.js';
+import type { AgentEvent, FlowStepEventData } from '../types/index.js';
 import { StreamAssembler } from './stream-assembler.js';
 import { wrapText, visibleWidth, stripAnsi } from './ansi.js';
 import { renderSimpleMarkdown } from './markdown.js';
@@ -133,6 +133,64 @@ export class SharonTUI {
   private printSystemMessage(text: string): void {
     this.writeln();
     this.writeln(` ${theme.dim('•')} ${theme.system(text)}`);
+  }
+
+  /**
+   * 打印流程展示卡片（设计理念 → 代码落点 → 现场数据）
+   *
+   * 视觉风格：
+   * - 顶部：带颜色的标签条（理念编号 + 状态图标 + 短标题）
+   * - 中部：换行缩进的理念描述
+   * - 底部：可选的现场数据列表（每行一个）
+   */
+  private printFlowStep(data: FlowStepEventData): void {
+    // 状态 → 颜色 + 图标
+    const statusMap: Record<FlowStepEventData['status'], { color: (t: string) => string; icon: string; label: string }> = {
+      start: { color: theme.accent, icon: '○', label: '开始' },
+      progress: { color: theme.accentSoft, icon: '●', label: '进行中' },
+      done: { color: theme.success, icon: '✓', label: '完成' },
+      failed: { color: theme.error, icon: '✗', label: '失败' },
+      rollback: { color: theme.error, icon: '↶', label: '回退' },
+      alternate: { color: theme.accent, icon: '↪', label: '备用路径' },
+    };
+    const s = statusMap[data.status];
+
+    // 标签：理念/步骤编号
+    let tag: string;
+    if (data.concept) {
+      tag = `理念 ${data.concept}`;
+    } else if (data.step) {
+      tag = `步骤 ${data.step}/6`;
+    } else {
+      tag = '阶段';
+    }
+
+    // 顶部标签条
+    const width = getTermWidth();
+    const innerWidth = Math.max(20, width - 2);
+    const tagBar = ` ${s.icon} ${theme.bold(s.color(tag))} ${theme.dim('·')} ${s.color(data.title)} ${theme.dim('·')} ${theme.dim(s.label)} `;
+    this.writeln();
+    this.writeln(theme.border('┌─') + tagBar + theme.border('─'.repeat(Math.max(2, innerWidth - stripAnsi(tagBar).length - 1)) + '┐'));
+
+    // 描述
+    const descLines = wrapText(data.description, innerWidth - 2);
+    for (const line of descLines) {
+      this.writeln(theme.border('│') + ` ${s.color(line)} ` + theme.border('│'));
+    }
+
+    // 现场数据
+    if (data.context && data.context.length > 0) {
+      this.writeln(theme.border('│') + ` ${theme.dim('─'.repeat(innerWidth - 2))} ` + theme.border('│'));
+      for (const ctx of data.context) {
+        const ctxLines = wrapText('• ' + ctx, innerWidth - 4);
+        for (const line of ctxLines) {
+          this.writeln(theme.border('│') + `   ${theme.dim(line)} ` + theme.border('│'));
+        }
+      }
+    }
+
+    // 底部
+    this.writeln(theme.border('└' + '─'.repeat(innerWidth) + '┘'));
   }
 
   /** 更新输入提示行（TTY 模式下重绘当前行） */
@@ -274,6 +332,14 @@ export class SharonTUI {
         this.printDone();
         this.redrawInput();
         break;
+
+      case 'flow_step': {
+        // 流程展示卡片：理念 → 代码落点 → 现场数据
+        const flowData = event.data as FlowStepEventData;
+        this.clearInputLine();
+        this.printFlowStep(flowData);
+        break;
+      }
     }
     // 不再每次事件后都 redrawInput，只在真正完成时调用
   }

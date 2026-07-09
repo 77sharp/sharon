@@ -173,4 +173,29 @@ describe('EntityParser', () => {
     expect(files).toHaveLength(1);
     expect(files[0].content).toBe('/valid.txt');
   });
+
+  it('predicts goal entities for simple conversation input', async () => {
+    const { result } = await parse('你好');
+
+    expect(result.predictedGoalEntities).toBeDefined();
+    expect(Array.isArray(result.predictedGoalEntities)).toBe(true);
+    // 简单对话应至少预测 draft_output 回复文本实体
+    const draftOutputs = result.predictedGoalEntities.filter((e) => e.type === 'draft_output');
+    expect(draftOutputs.length).toBeGreaterThanOrEqual(1);
+    expect(draftOutputs[0].summary).toContain('draft_output');
+  });
+
+  it('predicts goal entities for document task input with outline keyword', async () => {
+    const { result } = await parse('请为这个文件生成大纲');
+
+    expect(result.predictedGoalEntities).toBeDefined();
+    expect(Array.isArray(result.predictedGoalEntities)).toBe(true);
+    // 文档任务应预测 draft_output 和 document 实体
+    const draftOutputs = result.predictedGoalEntities.filter((e) => e.type === 'draft_output');
+    expect(draftOutputs.length).toBeGreaterThanOrEqual(1);
+    const documents = result.predictedGoalEntities.filter((e) => e.type === 'document');
+    expect(documents.length).toBeGreaterThanOrEqual(1);
+    // 大纲关键词应映射为 outline 子类型
+    expect(documents.some((d) => d.summary.toLowerCase().includes('outline'))).toBe(true);
+  });
 });

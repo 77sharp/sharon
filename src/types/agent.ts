@@ -39,6 +39,20 @@ export interface AgentTool {
    * 在 schema 验证之后执行，用于业务逻辑验证
    */
   validateInput?: (args: Record<string, unknown>) => Promise<ValidationResult | null>;
+
+  /**
+   * 工具消费的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
+   * 用于 RoutePlanner 做精确结构化匹配：tool.consumes ⊇ startTypes
+   * 若不提供，回退到文本包含匹配（兼容现有行为）
+   */
+  consumes?: string[];
+
+  /**
+   * 工具产出的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
+   * 用于 RoutePlanner 做精确结构化匹配：tool.produces ⊇ goalTypes
+   * 若不提供，回退到文本包含匹配（兼容现有行为）
+   */
+  produces?: string[];
 }
 
 /**
@@ -241,7 +255,7 @@ export interface AgentConfig {
 /**
  * Agent 事件类型
  */
-export type AgentEventType = 
+export type AgentEventType =
   | 'message'
   | 'thinking'
   | 'stream_delta'
@@ -251,16 +265,97 @@ export type AgentEventType =
   | 'tool_output'
   | 'error'
   | 'done'
-  | 'plan_update';
+  | 'plan_update'
+  | 'flow_step'
+  | 'efsm_graph';
 
 export interface StreamDeltaEventData {
   text: string;
+}
+
+/**
+ * 流程展示事件数据
+ * 用于在执行时显示框架设计理念的具体落点
+ */
+export interface FlowStepEventData {
+  /** 设计理念编号（1-14），undefined 表示通用阶段 */
+  concept?: number;
+  /** 6 步子规划流程编号（1-6），undefined 表示非子规划步骤 */
+  step?: number;
+  /** 状态：开始 / 进行中 / 完成 / 失败 */
+  status: 'start' | 'progress' | 'done' | 'failed' | 'rollback' | 'alternate';
+  /** 理念/步骤的简短标题 */
+  title: string;
+  /** 理念/步骤的详细描述（来自设计文档原文） */
+  description: string;
+  /** 当前上下文的关键数据（如锚点 ID、实体类型等），可多行 */
+  context?: string[];
 }
 
 export interface StreamEndEventData {
   hasToolCalls: boolean;
   fullContent: string;
   finishReason?: string | null;
+}
+
+/**
+ * EFSM 图可视化事件数据
+ * 用于 Web Dashboard 实时显示锚点图、状态流转和实体信息
+ */
+export interface EFSMGraphEventData {
+  /** 事件子类型 */
+  kind: 'planned' | 'anchor_status' | 'entity_update' | 'verification' | 'planning_step';
+  /** EFSM 定义（kind=planned 时发送完整定义） */
+  efsm?: {
+    anchors: Array<{
+      id: string;
+      name: string;
+      inputTypes: string[];
+      inputDescriptions: string[];
+      outputType: string;
+      outputDescription: string;
+    }>;
+    transitions: Array<{
+      from: string;
+      to: string;
+      name: string;
+      availableTools: string[];
+      maxRounds: number;
+      verifiers: string[];
+    }>;
+    start: string;
+    goal: string;
+  };
+  /** 锚点状态（kind=anchor_status 时） */
+  anchorId?: string;
+  anchorStatus?: 'planned' | 'active' | 'done' | 'failed' | 'alternate';
+  /** 验证结果（kind=verification 时） */
+  verificationResult?: { valid: boolean; reason?: string };
+  /** 实体信息（kind=entity_update 时） */
+  entity?: {
+    id: string;
+    type: string;
+    summary: string;
+    provenance: { anchorId: string; tool?: string; llm?: boolean };
+    verified: boolean;
+  };
+  /** 当前活跃锚点 ID */
+  activeAnchorId?: string;
+  /** 规划步骤信息（kind=planning_step 时，展示递归二分过程） */
+  planningStep?: {
+    /** 递归深度 */
+    depth: number;
+    /** 起始实体 */
+    start: { type: string; summary: string };
+    /** 目标实体 */
+    goal: { type: string; summary: string };
+    /** RoutePlanner 结果 */
+    route: { direct: boolean; matchedTools: string[] };
+    /** LLM 建议的中间锚点（null 表示 LLM 判断不需要中间锚点） */
+    middleSuggestion: { type: string; summary: string; tools: string[] } | null;
+    /** 最终决策 */
+    decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle';
+  };
 }
 
 /**

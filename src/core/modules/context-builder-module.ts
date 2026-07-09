@@ -11,7 +11,7 @@ import type { IModule, ModuleContext } from '../module-registry.js';
 import type { PromptModule, ToolModule } from '../module-registry.js';
 import type { AgentTool } from '../../types/agent.js';
 import type { Message } from '../../types/api.js';
-import type { Anchor, DataEntity } from '../anchor/types.js';
+import type { Anchor, Transition, DataEntity } from '../anchor/types.js';
 import { ImportanceScorer } from '../anchor/importance-scorer.js';
 
 /** 数据实体 → API 消息映射 */
@@ -23,6 +23,9 @@ export function entityToMessage(entity: DataEntity): Message | undefined {
     case 'user_input':
       return { role: 'user', content: textContent };
     case 'draft_output':
+    case 'final_output':
+      // final_output 是上一轮 draft_output 经 stance 转换后的最终输出（理念 1：跨任务状态衔接）
+      // 作为 assistant 消息呈现，使 LLM 能正确回忆上一轮的回复
       return { role: 'assistant', content: textContent };
     case 'tool_result':
       return { role: 'tool', content: textContent, toolCallId: entity.id };
@@ -53,8 +56,11 @@ function estimateTokens(text: string): number {
   return Math.ceil((text || '').length / 4);
 }
 
-/** buildForAnchor 输入 */
+/** buildForAnchor 输入（理念 14：Transition 承载任务操作字段） */
 export interface BuildForAnchorParams {
+  /** 当前转换（承载 promptTemplate / availableTools / maxRounds / verifiers） */
+  transition: Transition;
+  /** 当前锚点（承载输入/输出实体需求信息） */
   anchor: Anchor;
   entities: DataEntity[];
   tokenBudget: number;
@@ -106,17 +112,17 @@ export class ContextBuilderModule implements IModule {
   }
 
   /**
-   * 为单个锚点构造上下文（理念 7：per-anchor 上下文设计）
-   * 1. 按 anchor.availableTools 过滤工具，构建系统提示词
-   * 2. 附带锚点目标指引（promptTemplate）
+   * 为单个锚点构造上下文（理念 7：per-anchor 上下文设计；理念 14：Transition 承载工具/提示词）
+   * 1. 按 transition.availableTools 过滤工具，构建系统提示词
+   * 2. 附带锚点目标指引（transition.promptTemplate）
    * 3. 按 importance + 依赖距离排序实体，在 token 预算内选取并组装消息
    */
   async buildForAnchor(params: BuildForAnchorParams): Promise<BuiltContext> {
-    const { anchor, entities, tokenBudget, systemStance } = params;
+    const { transition, anchor, entities, tokenBudget, systemStance } = params;
 
-    // 1. 工具过滤
+    // 1. 工具过滤（理念 14：从 Transition 读取）
     const allTools = this.fetchTools();
-    const allowed = new Set(anchor.availableTools);
+    const allowed = new Set(transition.availableTools);
     const selectedTools =
       allowed.size === 0
         ? []
@@ -131,9 +137,9 @@ export class ContextBuilderModule implements IModule {
       language: params.language,
     });
 
-    // 3. 锚点目标指引（取代占位 "Transform X into Y"）
-    const guidance = anchor.promptTemplate
-      ? `\n\n# Anchor Goal\n${anchor.promptTemplate}`
+    // 3. 锚点目标指引（理念 14：从 Transition 读取 promptTemplate）
+    const guidance = transition.promptTemplate
+      ? `\n\n# Anchor Goal\n${transition.promptTemplate}`
       : '';
     const stanceDirective = systemStance
       ? `\n\n# Stance\n${typeof systemStance.content === 'string' ? systemStance.content : JSON.stringify(systemStance.content)}`

@@ -273,6 +273,8 @@ export const webTools = {
       'Automatically falls back to alternative engines if one fails. ' +
       'Returns a list of search results with titles, URLs, and snippets. ' +
       'Use this to find information on the internet when you need current data, facts, or references.',
+    produces: ['tool_result'],
+    consumes: ['user_input'],
     parameters: {
       query: {
         type: 'string',
@@ -302,6 +304,8 @@ export const webTools = {
       'Fetch and extract text content from a web page URL. ' +
       'Use this to read the content of a web page found via web_search, or any URL the user provides. ' +
       'Returns the page text with HTML tags removed.',
+    produces: ['tool_result'],
+    consumes: ['user_input'],
     parameters: {
       url: {
         type: 'string',

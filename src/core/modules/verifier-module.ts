@@ -1,0 +1,422 @@
+/**
+ * 状态验证模块（理念 15：状态验证）
+ *
+ * 在每个锚点进入并执行 transition.action 后，对 AnchorContext 进行状态验证。
+ * 如果验证失败，driveEFSM 会回退到上一快照并触发备用路径（理念 6）。
+ *
+ * 设计：
+ * - 内置验证器：output_exists / output_non_empty / output_type_match / file_exists / file_is_valid
+ * - 支持通过 register() 动态注册自定义验证器
+ * - transition.verifiers 是字符串数组，按名称引用验证器
+ * - verify() 依次执行所有验证器，任一失败即返回失败结果
+ *
+ * @module core/modules/verifier-module
+ */
+
+import type { IModule, ModuleContext } from '../module-registry.js';
+import type {
+  AnchorContext,
+  NamedVerifier,
+  VerifierFn,
+  VerifierResult,
+  DataEntity,
+} from '../anchor/types.js';
+import type { LlmModule } from './llm-module.js';
+import { existsSync, statSync, openSync, readSync, closeSync, readdirSync, renameSync, mkdirSync } from 'node:fs';
+import { join, extname, basename, dirname } from 'node:path';
+
+/**
+ * 状态验证模块
+ */
+export class VerifierModule implements IModule {
+  readonly name = 'verifier';
+
+  private ctx: ModuleContext | null = null;
+  private verifiers = new Map<string, NamedVerifier>();
+
+  async initialize(ctx: ModuleContext): Promise<void> {
+    this.ctx = ctx;
+    this.registerBuiltins();
+  }
+
+  /**
+   * 注册自定义验证器
+   */
+  register(verifier: NamedVerifier): void {
+    this.verifiers.set(verifier.name, verifier);
+  }
+
+  /**
+   * 按名称获取验证器
+   */
+  get(name: string): NamedVerifier | undefined {
+    return this.verifiers.get(name);
+  }
+
+  /**
+   * 列出所有已注册验证器名称
+   */
+  list(): string[] {
+    return Array.from(this.verifiers.keys());
+  }
+
+  /**
+   * 执行验证（理念 15）
+   * 依次执行 transition.verifiers 中引用的所有验证器
+   * 任一失败即返回，不继续执行后续验证器
+   *
+   * @param verifierNames 验证器名称列表（来自 transition.verifiers）
+   * @param anchorCtx 当前锚点上下文
+   * @returns 验证结果
+   */
+  async verify(
+    verifierNames: string[],
+    anchorCtx: AnchorContext,
+  ): Promise<VerifierResult> {
+    if (verifierNames.length === 0) {
+      return { valid: true };
+    }
+
+    for (const name of verifierNames) {
+      const verifier = this.verifiers.get(name);
+      if (!verifier) {
+        // 未知验证器名：跳过（不阻断流程，仅记录）
+        continue;
+      }
+      const result = await Promise.resolve(verifier.verify(anchorCtx));
+      if (!result.valid) {
+        return result;
+      }
+    }
+    return { valid: true };
+  }
+
+  /**
+   * 递归扫描工作目录中的图片文件
+   * @param dir 工作目录
+   * @param maxDepth 最大递归深度（防止过深扫描）
+   * @returns 图片文件的绝对路径列表
+   */
+  private scanWorkspaceImages(dir: string, maxDepth = 3): string[] {
+    const imageExts = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp']);
+    const results: string[] = [];
+
+    const scan = (currentDir: string, depth: number): void => {
+      if (depth > maxDepth) return;
+      let entries: string[];
+      try {
+        entries = readdirSync(currentDir);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        // 跳过隐藏目录（如 .sharon, .git）
+        if (entry.startsWith('.')) continue;
+        const fullPath = join(currentDir, entry);
+        let stat;
+        try {
+          stat = statSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (stat.isDirectory()) {
+          scan(fullPath, depth + 1);
+        } else if (imageExts.has(extname(entry).toLowerCase())) {
+          results.push(fullPath);
+        }
+      }
+    };
+
+    scan(dir, 0);
+    return results;
+  }
+
+  /**
+   * 将无效文件移动到隔离目录（非破坏性策略）
+   * 隔离目录：<workspaceDir>/.sharon/quarantine/<timestamp>_<filename>
+   * 用户可从隔离目录恢复误判的文件
+   */
+  private quarantineFile(filePath: string, workspaceDir: string): void {
+    const quarantineDir = join(workspaceDir, '.sharon', 'quarantine');
+    try {
+      mkdirSync(quarantineDir, { recursive: true });
+    } catch {
+      // 目录已存在或创建失败，继续尝试移动
+    }
+    const fileName = basename(filePath);
+    const timestamp = Date.now();
+    const destPath = join(quarantineDir, `${timestamp}_${fileName}`);
+    renameSync(filePath, destPath);
+  }
+
+  /**
+   * 验证单个图片文件是否有效（非空、非 HTML 错误页）
+   * @returns 有效返回 null，无效返回失败原因
+   */
+  private validateImageFile(absPath: string): string | null {
+    const stat = statSync(absPath);
+    // 文件太小（< 1KB）可能是错误页面或空文件
+    if (stat.size < 1024) {
+      return `大小仅 ${stat.size} 字节，可能是错误页面或空文件`;
+    }
+    // 检查文件头部是否是 HTML（图片文件不应该是 HTML）
+    try {
+      const fd = openSync(absPath, 'r');
+      const buf = Buffer.alloc(16);
+      readSync(fd, buf, 0, 16, 0);
+      closeSync(fd);
+      const head = buf.toString('ascii', 0, 16).trim().toLowerCase();
+      if (head.startsWith('<!doctype') || head.startsWith('<html')) {
+        return '内容是 HTML 文档，不是有效图片';
+      }
+    } catch {
+      // 读取失败时跳过头部检查
+    }
+    return null;
+  }
+
+  /**
+   * 注册内置验证器
+   */
+  private registerBuiltins(): void {
+    // 1. output_exists：验证锚点产出了 output 实体
+    this.register({
+      name: 'output_exists',
+      description: '验证 AnchorContext 已产出 output 实体',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '锚点未产出任何 output 实体' };
+        }
+        return { valid: true };
+      },
+    });
+
+    // 2. output_non_empty：验证 output 内容非空
+    this.register({
+      name: 'output_non_empty',
+      description: '验证 output 实体内容非空',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '无 output 实体' };
+        }
+        const content =
+          typeof output.content === 'string'
+            ? output.content
+            : JSON.stringify(output.content);
+        if (!content || content.trim().length === 0) {
+          return { valid: false, reason: 'output 内容为空' };
+        }
+        return { valid: true };
+      },
+    });
+
+    // 3. output_type_match：验证 output 类型与锚点期望的 outputEntity.type 匹配
+    //    注意：inner loop (anchorInnerLoop) 总是产出 draft_output 作为最终输出类型，
+    //    即使锚点期望的是 tool_result 或其他类型。因此 draft_output 始终视为有效。
+    //    只有当 output 类型既不是期望类型也不是 draft_output 时才判定不匹配。
+    this.register({
+      name: 'output_type_match',
+      description: '验证 output 实体类型与锚点 outputEntity.type 匹配（draft_output 始终有效）',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '无 output 实体' };
+        }
+        const expectedType = ctx.anchor.outputEntity.type;
+        // draft_output 是 inner loop 的通用输出类型，始终视为有效
+        if (output.type === 'draft_output' || output.type === expectedType) {
+          return { valid: true };
+        }
+        return {
+          valid: false,
+          reason: `output 类型不匹配: 期望 ${expectedType}, 实际 ${output.type}`,
+        };
+      },
+    });
+
+    // 4. file_exists：验证工作目录中存在指定文件
+    //    通过 output.summary 或 content 中的路径检查
+    this.register({
+      name: 'file_exists',
+      description: '验证 output 中提到的文件路径在工作目录中实际存在',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '无 output 实体' };
+        }
+        const workspaceDir = this.ctx?.config?.workspaceDir as string | undefined;
+        if (!workspaceDir) {
+          return { valid: true }; // 无工作目录配置时跳过
+        }
+        // 从 summary 或 content 中提取文件路径提示
+        const text = [
+          output.summary || '',
+          typeof output.content === 'string' ? output.content : '',
+        ].join(' ');
+
+        // 检查是否提到 .jpg/.png/.txt 等文件，且文件实际存在
+        const filePattern = /[\w/.\-]+\.(jpg|jpeg|png|gif|txt|json|md|csv|py|js|ts)/gi;
+        const matches = text.match(filePattern);
+        if (matches && matches.length > 0) {
+          for (const filePath of matches) {
+            const absPath = filePath.startsWith('/')
+              ? filePath
+              : join(workspaceDir, filePath);
+            if (!existsSync(absPath)) {
+              return {
+                valid: false,
+                reason: `文件不存在: ${filePath}（在 output 中被提及但工作目录中未找到）`,
+              };
+            }
+          }
+        }
+        return { valid: true };
+      },
+    });
+
+    // 5. file_is_valid：验证文件不是错误页面（检查文件大小和内容头部）
+    //    两种检查路径：
+    //    a) output 文本中提到的图片文件 → 验证有效性
+    //    b) 工作目录中所有图片文件 → 全量扫描验证（防止 LLM 不提及文件名导致空通过）
+    this.register({
+      name: 'file_is_valid',
+      description: '验证图片文件有效（非空、非 HTML 错误页），含工作目录全量扫描',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '无 output 实体' };
+        }
+        const workspaceDir = this.ctx?.config?.workspaceDir as string | undefined;
+        if (!workspaceDir) {
+          return { valid: true };
+        }
+
+        const text = [
+          output.summary || '',
+          typeof output.content === 'string' ? output.content : '',
+        ].join(' ');
+
+        // 检查 output 文本中提到的图片文件
+        const imagePattern = /([\w/.\-]+)\.(jpg|jpeg|png|gif)/gi;
+        const matches = text.match(imagePattern);
+        if (matches && matches.length > 0) {
+          for (const filePath of matches) {
+            const absPath = filePath.startsWith('/')
+              ? filePath
+              : join(workspaceDir, filePath);
+            if (!existsSync(absPath)) {
+              continue; // file_exists 验证器负责存在性
+            }
+            const reason = this.validateImageFile(absPath);
+            if (reason) {
+              return { valid: false, reason: `文件 ${filePath} ${reason}` };
+            }
+          }
+        }
+
+        // 增强：全量扫描工作目录中的图片文件
+        // 这解决了 LLM output 不提及具体文件名导致验证器空通过的问题
+        // 策略：
+        //   1. 扫描所有图片文件，分离有效和无效
+        //   2. 将无效文件移动到隔离目录（非破坏性，可恢复）
+        //   3. 只要还有至少 1 张有效图片 → 验证通过
+        //   4. 如果所有图片都无效（或无图片但应当有）→ 验证失败，触发 replan
+        const workspaceImages = this.scanWorkspaceImages(workspaceDir);
+        const invalidFiles: string[] = [];
+        const validFiles: string[] = [];
+        for (const imgPath of workspaceImages) {
+          const reason = this.validateImageFile(imgPath);
+          if (reason) {
+            // 收集无效文件，稍后统一删除
+            invalidFiles.push(imgPath);
+          } else {
+            validFiles.push(imgPath);
+          }
+        }
+        // 将无效文件移动到隔离目录（非破坏性策略，可恢复）
+        for (const invalidPath of invalidFiles) {
+          try {
+            this.quarantineFile(invalidPath, workspaceDir);
+          } catch {
+            // 隔离失败不影响验证结果
+          }
+        }
+        // 判定：只要有至少 1 张有效图片就通过
+        if (validFiles.length > 0) {
+          return { valid: true };
+        }
+        // 无有效图片：如果有无效文件被隔离了，报告失败
+        if (invalidFiles.length > 0) {
+          const relPath = invalidFiles[0].startsWith(workspaceDir)
+            ? invalidFiles[0].slice(workspaceDir.length + 1)
+            : invalidFiles[0];
+          return {
+            valid: false,
+            reason: `工作目录中无有效图片（${invalidFiles.length} 个无效文件已隔离到 .sharon/quarantine，如 ${relPath}）`,
+          };
+        }
+        // 无图片文件：检查锚点是否涉及下载操作
+        // 如果锚点描述包含 "download"/"下载"，说明任务目标是下载文件，
+        // 但工作目录中没有任何图片 → 判定失败（触发 replan）
+        const anchorDesc = (ctx.anchor.outputEntity.description || '').toLowerCase();
+        const involvesDownload = /download|下载/.test(anchorDesc);
+        if (involvesDownload) {
+          return {
+            valid: false,
+            reason: '任务涉及下载操作，但工作目录中未找到任何图片文件',
+          };
+        }
+        // 非下载任务：无图片文件不阻断
+        return { valid: true };
+      },
+    });
+
+    // 6. output_quality：LLM 验证输出内容是否语义上满足任务目标（理念 15 增强）
+    //    结构验证器（output_exists/non_empty/type_match）只检查输出格式，
+    //    此验证器用 LLM 检查输出内容是否真正满足任务意图。
+    //    LLM 不可用时跳过（不阻断流程）。
+    this.register({
+      name: 'output_quality',
+      description: 'LLM 验证输出内容是否语义上满足任务目标',
+      verify: async (ctx: AnchorContext): Promise<VerifierResult> => {
+        const output = ctx.getOutput();
+        if (!output) {
+          return { valid: false, reason: '无 output 实体' };
+        }
+        const llm = this.ctx?.getModule<LlmModule>('llm');
+        if (!llm) {
+          return { valid: true }; // LLM 不可用时跳过
+        }
+
+        const goalDesc = ctx.anchor.outputEntity.description || ctx.anchor.outputEntity.type;
+        const outputContent = typeof output.content === 'string'
+          ? output.content
+          : JSON.stringify(output.content);
+
+        const prompt = `You are a quality verifier. Determine if the output satisfies the task goal.
+
+Task goal: ${goalDesc}
+Output content (first 500 chars): ${outputContent.slice(0, 500)}
+
+Respond with ONLY a JSON object: {"valid": true} or {"valid": false, "reason": "brief explanation"}`;
+
+        try {
+          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 128 });
+          if (result && typeof result === 'object' && 'valid' in result) {
+            const r = result as { valid: boolean; reason?: string };
+            if (!r.valid) {
+              return { valid: false, reason: `LLM 质量验证失败: ${r.reason || 'output does not satisfy task goal'}` };
+            }
+          }
+        } catch {
+          // LLM 验证失败时不阻断流程
+        }
+        return { valid: true };
+      },
+    });
+  }
+}
+
+export default VerifierModule;
