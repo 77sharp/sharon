@@ -641,20 +641,19 @@ If no tool can do this directly, return []`;
     // 即使没有中间数据产出，用户实体和系统实体的状态也发生了变化，需要流转
     // 当规划器只产出一个锚点时（direct 路径，无中间锚点），
     // 拆分为起始锚点(1a) + 结果锚点(1b)，保证所有任务都有状态流转
-    let splitStartAnchorId: string | null = null;
     if (entries.length === 1) {
       const single = entries[0];
       const startReq = single.anchor.inputEntities[0];
       // 起始锚点(1a)：描述起始状态（user_input + system_stance 等已有实体）
-      // inner loop 在此锚点执行，产出 draft_output（v1.2 fix：起始锚点无 incoming，
-      // driveEFSM 使用首个 outgoing transition 的 action 执行 inner loop）
+      // 仅作状态检查点，不执行任务操作（理念14）
       const startAnchor: Anchor = {
         id: `anchor_${randomUUID().slice(0, 8)}`,
         name: `1a: ${startReq ? startReq.type : 'start'}`,
         inputEntities: single.anchor.inputEntities,
         outputEntity: single.anchor.outputEntity,
       };
-      // 结果锚点(1b)：描述结果状态（状态检查点，不重复执行 inner loop）
+      // 结果锚点(1b)：描述结果状态
+      // transition 1a→1b 的 action 用 1b 的 context 执行 inner loop，产出 draft_output
       const goalAnchor: Anchor = {
         id: `anchor_${randomUUID().slice(0, 8)}`,
         name: `1b: ${single.anchor.outputEntity.type}`,
@@ -665,19 +664,24 @@ If no tool can do this directly, return []`;
         { anchor: startAnchor, tools: single.tools },
         { anchor: goalAnchor, tools: [] },
       ];
-      splitStartAnchorId = startAnchor.id;
     }
 
     const anchors = entries.map((e) => e.anchor);
+    const startAnchorId = anchors[0]?.id ?? '';
     const toolsByAnchorId = new Map<string, string[]>(entries.map((e) => [e.anchor.id, e.tools]));
     const transitions: Transition[] = [];
     for (let i = 0; i < entries.length - 1; i++) {
       const fromEntry = entries[i];
       const toEntry = entries[i + 1];
-      const guard: GuardCondition = {
-        description: `Output of anchor "${fromEntry.anchor.name}" exists`,
-        evaluate: (ctx) => !!ctx.getOutput(),
-      };
+      // 理念 14：起始锚点是状态检查点，无 output 可检查，guard 始终通过
+      // 非起始锚点的 guard 检查源锚点的 output 是否存在（由上一转换的 action 产出）
+      const isStartTransition = fromEntry.anchor.id === startAnchorId;
+      const guard: GuardCondition = isStartTransition
+        ? { description: `Start anchor "${fromEntry.anchor.name}" always transitions`, evaluate: () => true }
+        : {
+            description: `Output of anchor "${fromEntry.anchor.name}" exists`,
+            evaluate: (ctx) => !!ctx.getOutput(),
+          };
       // 为 transition 生成具体 promptTemplate 和附带任务操作字段
       const transition = this.buildTransition(
         fromEntry.anchor,
@@ -688,13 +692,12 @@ If no tool can do this directly, return []`;
       transitions.push(transition);
     }
 
-    // 两锚点拆分时，goal 检查起始锚点（1a）的 output，而非终端锚点（1b）。
-    // 原因：inner loop 在起始锚点执行并产出 draft_output（provenance.anchorId = 1a.id），
-    // 结果锚点（1b）仅作状态标记，不重复执行 inner loop。
-    // 多锚点 EFSM 仍检查终端锚点（每个锚点各自执行 inner loop 产出各自 output）。
-    const goalAnchorId = splitStartAnchorId
-      ?? entries[entries.length - 1]?.anchor.id
-      ?? '';
+    // 理念 14：goal 检查终端锚点的 output。
+    // 新 driveEFSM 流程中，transition action 用目标锚点的 context 执行，
+    // output.provenance.anchorId = 目标锚点 id。
+    // 两锚点拆分时，transition 1a→1b 的 action 用 1b 的 context 执行，
+    // 产出 draft_output（provenance = 1b.id），goal 检查 1b 即可满足。
+    const goalAnchorId = entries[entries.length - 1]?.anchor.id ?? '';
     const goal: GoalCondition = {
       description: `Anchor "${goalAnchorId}" produced output (${goalEntity.type})`,
       evaluate: (entities) =>

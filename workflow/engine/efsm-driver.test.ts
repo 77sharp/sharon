@@ -46,10 +46,9 @@ function makeEntity(
 /**
  * 默认 action（幂等）：在 ctx 上设置 output 并加入仓库
  *
- * 在新模型下，每个 transition.action 会被调用两次：
- * 1. incoming（进入目标锚点时）：执行实际操作
- * 2. outgoing（离开当前锚点时）：仅做状态跳转，应跳过已完成的 output 设置
- * 幂等性保证第二次调用不会重复产出。
+ * 理念14：transition.action 用目标锚点的 context 执行，
+ * 产出 output（provenance = 目标锚点 id）。
+ * 幂等性保证重复调用不会重复产出。
  */
 async function defaultAction(ctx: AnchorContext): Promise<AnchorContext> {
   if (ctx.getOutput()) {
@@ -184,9 +183,9 @@ describe('driveEFSM', () => {
       },
     });
 
-    // 新模型：a1（无 incoming）→ outgoing a1->a2 产出 out-a1；
-    //        入 a2 后 incoming a1->a2 产出 out-a2，goal 达成。
-    expect(anchorLog).toEqual(['a1', 'a2']);
+    // 理念14：a1（状态检查点）→ outgoing a1->a2 用 a2 的 context 执行 action 产出 out-a2；
+    //        入 a2 后 goal 已满足 → 返回。onAnchorExecuted 仅对 a2 调用。
+    expect(anchorLog).toEqual(['a2']);
     expect(result.goalReached).toBe(true);
     expect(result.lastOutput?.id).toBe('out-a2');
   });
@@ -226,8 +225,9 @@ describe('driveEFSM', () => {
       },
     });
 
-    // 主路径 guard 失败 → 走 bypass 到 a3
-    expect(anchorLog).toEqual(['a1', 'a3']);
+    // 理念14：起始锚点评估 guard → a1->a2 guard false, a1->a3 guard true → 走 bypass 到 a3
+    // action 用 a3 的 context 执行 → out-a3 → onAnchorExecuted 仅对 a3 调用
+    expect(anchorLog).toEqual(['a3']);
     expect(result.goalReached).toBe(true);
     expect(result.lastOutput?.id).toBe('out-a3');
   });
@@ -256,8 +256,8 @@ describe('driveEFSM', () => {
       },
     });
 
-    // 起始锚点无出边：没有 action 运行；onAnchorExecuted 仍会被调用一次（无 incoming）
-    expect(anchorLog).toEqual(['a1']);
+    // 理念14：起始锚点无出边 → 无 action 执行 → onAnchorExecuted 不被调用
+    expect(anchorLog).toEqual([]);
     expect(result.goalReached).toBe(false);
     expect(result.lastOutput).toBeUndefined();
   });
@@ -375,8 +375,8 @@ describe('driveEFSM', () => {
       ],
       start: 'a1',
       goal: {
-        description: 'a2p produced output (备用路径生效)',
-        evaluate: (entities) => entities.some((e) => e.provenance?.anchorId === 'a2p'),
+        description: 'a3p produced output (备用路径生效)',
+        evaluate: (entities) => entities.some((e) => e.provenance?.anchorId === 'a3p'),
       },
     };
 
@@ -413,23 +413,18 @@ describe('driveEFSM', () => {
       onFailureReplan: async () => altSub,
     });
 
-    // 新模型执行顺序：
-    // 1. enter a1（无 incoming）→ outgoing a1->a2 产出 out-a1
-    // 2. enter a2（incoming a1->a2）→ 产出 out-a2
-    // 3. outgoing a2->a3 抛错 → handleFailure → splice 备用子 EFSM
-    // 4. enter a2p（备用子 EFSM 起点，incoming a2p->a3p）→ 产出 out-a2p
-    // 5. goal "a2p produced output" 已满足 → driveEFSM 返回（不继续到 a3p）
-    expect(anchorLog).toContain('a1');
+    // 理念14 执行顺序：
+    // 1. enter a1（状态检查点）→ outgoing a1->a2 用 a2 context 执行 action → out-a2 → onAnchorExecuted(a2) → a2
+    // 2. enter a2（状态检查点）→ outgoing a2->a3 用 a3 context 执行 action → 抛错 → handleFailure → splice 备用子 EFSM
+    // 3. enter a2p（状态检查点）→ outgoing a2p->a3p 用 a3p context 执行 action → out-a3p → onAnchorExecuted(a3p) → a3p
+    // 4. enter a3p → goal "a3p produced output" 已满足 → 返回
     expect(anchorLog).toContain('a2');
-    expect(anchorLog).toContain('a2p');
-    // a3 的入边 action 抛错导致 onAnchorExecuted 不会被调用（splice 之前 a3 也没进入过）
+    expect(anchorLog).toContain('a3p');
+    // a3 的 action 抛错导致 onAnchorExecuted 不会被调用
     expect(anchorLog).not.toContain('a3');
-    // goal 在 a2p 已满足（"a2p produced output"），所以不会继续进入 a3p
-    expect(anchorLog).not.toContain('a3p');
     expect(result.usedAlternatePath).toBe(true);
     expect(result.goalReached).toBe(true);
-    // 新模型：lastOutput 来自最近一次成功 action 的 ctx.getOutput()；
-    // 此处 a2p 入口的 incoming a2p->a3p 刚执行完，ctx.output = out-a2p
-    expect(result.lastOutput?.id).toBe('out-a2p');
+    // lastOutput 来自 a3p 的 context（transition a2p->a3p 的 action 产出 out-a3p）
+    expect(result.lastOutput?.id).toBe('out-a3p');
   });
 });

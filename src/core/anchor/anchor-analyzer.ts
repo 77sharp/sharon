@@ -93,15 +93,26 @@ export class AnchorAnalyzer {
 
   /**
    * 分析起始锚点 0a 的实体
-   * 从 repository 中获取已有的实体（user_input, system_stance, user_profile,
-   * file, document 等），这些构成起始锚点的数据实体。
+   *
+   * 只返回与当前任务相关的实体（避免历史实体膨胀）：
+   * - 最近一条 user_input（当前用户输入）
+   * - 最近一条 system_stance
+   * - 依赖当前 user_input 的实体（file/url/code_block/email 等，由 EntityParser 提取）
+   * - user_profile（跨任务持久化）
+   * - previousFinalOutput（理念 1：上一轮 final_output 注入）
+   *
    * 若仓库中尚无 user_input 实体，则根据用户输入创建一个（不写入仓库）。
    *
    * @param userInput - 当前用户输入文本
    * @param repository - 实体仓库
+   * @param previousFinalOutput - 上一轮 final_output（理念 1：跨任务衔接）
    * @returns 起始锚点持有的数据实体
    */
-  analyzeStartAnchor(userInput: string, repository: EntityRepository): DataEntity[] {
+  analyzeStartAnchor(
+    userInput: string,
+    repository: EntityRepository,
+    previousFinalOutput?: DataEntity,
+  ): DataEntity[] {
     const entities = repository.getAll();
     const now = Date.now();
 
@@ -128,14 +139,20 @@ export class AnchorAnalyzer {
           createdAt: now,
           summary: 'System stance for start anchor',
         },
+        ...(previousFinalOutput ? [previousFinalOutput] : []),
       ];
     }
 
+    // 找到最近的 user_input（createdAt 最大者）
+    const userInputs = entities
+      .filter((e) => e.type === 'user_input')
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const currentUserInput = userInputs[0];
+
     // 仓库非空但无 user_input：创建一个但不写入仓库
-    const hasUserInput = entities.some((e) => e.type === 'user_input');
-    if (!hasUserInput) {
+    if (!currentUserInput) {
       return [
-        ...entities,
+        ...entities.filter((e) => e.type === 'system_stance' || e.type === 'user_profile'),
         {
           id: `start_user_input_${randomUUID().slice(0, 8)}`,
           type: 'user_input',
@@ -146,10 +163,34 @@ export class AnchorAnalyzer {
           createdAt: now,
           summary: `User input: ${userInput.slice(0, 100)}`,
         },
+        ...(previousFinalOutput ? [previousFinalOutput] : []),
       ];
     }
 
-    return entities;
+    // 只返回与当前任务相关的实体：
+    // 1. 当前 user_input（最近创建的）
+    // 2. 最近一条 system_stance
+    // 3. 依赖当前 user_input 的实体（file/url/code_block/email 等）
+    // 4. user_profile（跨任务持久化）
+    // 5. previousFinalOutput（理念 1：跨任务衔接）
+    const latestSystemStance = entities
+      .filter((e) => e.type === 'system_stance')
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+
+    const relevantEntities = entities.filter((e) =>
+      e.id === currentUserInput.id ||
+      (latestSystemStance && e.id === latestSystemStance.id) ||
+      e.type === 'user_profile' ||
+      e.dependencies.includes(currentUserInput.id) ||
+      (previousFinalOutput && e.id === previousFinalOutput.id)
+    );
+
+    // 确保 previousFinalOutput 被包含（即使仓库中没有该实体）
+    if (previousFinalOutput && !relevantEntities.some((e) => e.id === previousFinalOutput.id)) {
+      relevantEntities.push(previousFinalOutput);
+    }
+
+    return relevantEntities;
   }
 
   /**

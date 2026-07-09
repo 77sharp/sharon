@@ -13,6 +13,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { execSync } from 'node:child_process';
 import type { AgentEvent, AgentEventHandler } from '../types/agent.js';
 
 /**
@@ -25,9 +26,33 @@ export class DashboardServer {
   /** 事件缓存：新客户端连接时重放 */
   private eventCache: AgentEvent[] = [];
   private readonly maxCacheSize = 500;
+  /** 端口被占用时的最大重试次数 */
+  private readonly maxKillRetries = 3;
+  private killRetryCount = 0;
 
   constructor(port?: number) {
     this.port = port || parseInt(process.env.SHARON_DASHBOARD_PORT || '7890', 10);
+  }
+
+  /**
+   * 杀掉占用指定端口的进程
+   * 使用 lsof 查找 PID，然后 kill -9
+   * @returns true 表示成功找到并杀掉了进程
+   */
+  private killPortOccupant(): boolean {
+    try {
+      const pid = execSync(`lsof -ti :${this.port} 2>/dev/null`, { encoding: 'utf-8' }).trim();
+      if (!pid) return false;
+
+      process.stdout.write(`\n⚠️ Dashboard: 端口 ${this.port} 被进程 ${pid} 占用，正在终止...\n`);
+      execSync(`kill -9 ${pid} 2>/dev/null`, { encoding: 'utf-8' });
+      // 等待端口释放
+      execSync('sleep 0.5', { encoding: 'utf-8' });
+      process.stdout.write(`✓ 进程 ${pid} 已终止\n`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   start(): void {
@@ -41,15 +66,27 @@ export class DashboardServer {
 
     this.httpServer.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {
-        process.stdout.write(`\n⚠️ Dashboard: 端口 ${this.port} 已被占用，尝试端口 ${this.port + 1}...\n`);
-        this.port += 1;
-        this.start();
+        if (this.killRetryCount < this.maxKillRetries) {
+          this.killRetryCount++;
+          process.stdout.write(`\n⚠️ Dashboard: 端口 ${this.port} 已被占用 (第 ${this.killRetryCount} 次重试)\n`);
+          // 先关闭当前失败的 server，再杀进程，最后重试
+          this.httpServer?.close();
+          this.httpServer = null;
+          if (this.killPortOccupant()) {
+            this.start(); // 在同一端口重试
+          } else {
+            process.stdout.write(`\n❌ Dashboard: 无法释放端口 ${this.port}（找不到占用进程或无权限终止）\n`);
+          }
+        } else {
+          process.stdout.write(`\n❌ Dashboard: 端口 ${this.port} 重试 ${this.maxKillRetries} 次仍被占用，放弃启动\n`);
+        }
       } else {
         process.stdout.write(`\n⚠️ Dashboard 启动失败: ${err.message}\n`);
       }
     });
 
     this.httpServer.listen(this.port, () => {
+      this.killRetryCount = 0; // 成功启动后重置计数
       process.stdout.write(`\n🎨 Dashboard: http://localhost:${this.port}\n`);
     });
   }

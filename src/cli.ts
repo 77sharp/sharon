@@ -61,11 +61,13 @@ async function main(): Promise<void> {
     toolMaxRetries: process.env.SHARON_TOOL_MAX_RETRIES ? parseInt(process.env.SHARON_TOOL_MAX_RETRIES, 10) : 0
   });
 
-  // 初始化所有模块（工具、记忆、压缩、技能、LLM、实体等通过 ModuleRegistry 自动注册）
-  await engine.initialize();
-
   // Agent 作为薄门面供 TUI 兼容使用
   const agent = new Agent(engine);
+
+  // 初始化所有模块（工具、记忆、压缩、技能、LLM、实体等通过 ModuleRegistry 自动注册）
+  // 同时启动 Dashboard（环境变量 SHARON_DASHBOARD=on 时）
+  await agent.initialize();
+
   const tui = new SharonTUI(agent);
 
   try {

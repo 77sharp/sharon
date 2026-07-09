@@ -99,22 +99,43 @@ describe('AnchorAnalyzer', () => {
   // ===== analyzeStartAnchor =====
 
   describe('analyzeStartAnchor', () => {
-    it('returns relevant entities from repository', () => {
+    it('returns only current task entities (not all repository entities)', () => {
       const repo = new EntityRepositoryImpl();
       const userInput = makeEntity({ id: 'u1', type: 'user_input', content: 'hello' });
       const stance = makeEntity({ id: 's1', type: 'system_stance' });
-      const file = makeEntity({ id: 'f1', type: 'file', content: './readme.md' });
+      // file 依赖当前 user_input → 应包含
+      const file = makeEntity({ id: 'f1', type: 'file', content: './readme.md', dependencies: ['u1'] });
+      // 历史工具结果 → 不应包含
+      const oldToolResult = makeEntity({ id: 'tr1', type: 'tool_result', content: 'old result' });
       repo.add(userInput);
       repo.add(stance);
       repo.add(file);
+      repo.add(oldToolResult);
 
       const entities = analyzer.analyzeStartAnchor('hello', repo);
 
-      // 返回仓库中所有相关实体
-      expect(entities).toHaveLength(3);
-      expect(entities.map((e) => e.type)).toContain('user_input');
-      expect(entities.map((e) => e.type)).toContain('system_stance');
-      expect(entities.map((e) => e.type)).toContain('file');
+      // 只返回当前 user_input + system_stance + file（依赖 user_input 的）
+      // 不返回历史 tool_result
+      expect(entities.map((e) => e.id)).toContain('u1');
+      expect(entities.map((e) => e.id)).toContain('s1');
+      expect(entities.map((e) => e.id)).toContain('f1');
+      expect(entities.map((e) => e.id)).not.toContain('tr1');
+    });
+
+    it('includes previousFinalOutput for cross-task continuity (理念 1)', () => {
+      const repo = new EntityRepositoryImpl();
+      const userInput = makeEntity({ id: 'u1', type: 'user_input', content: 'hello' });
+      const stance = makeEntity({ id: 's1', type: 'system_stance' });
+      repo.add(userInput);
+      repo.add(stance);
+
+      const prevFinal = makeEntity({ id: 'pf1', type: 'final_output', content: 'previous task result' });
+
+      const entities = analyzer.analyzeStartAnchor('hello', repo, prevFinal);
+
+      // 应包含 previousFinalOutput
+      expect(entities.map((e) => e.id)).toContain('pf1');
+      expect(entities.some((e) => e.type === 'final_output')).toBe(true);
     });
 
     it('creates user_input entity when none exists in repository', () => {
@@ -125,7 +146,9 @@ describe('AnchorAnalyzer', () => {
       const entities = analyzer.analyzeStartAnchor('你好世界', repo);
 
       // 应包含已有的 system_stance + 新建的 user_input
-      expect(entities).toHaveLength(2);
+      expect(entities.map((e) => e.type)).toContain('user_input');
+      expect(entities.map((e) => e.type)).toContain('system_stance');
+
       const userInput = entities.find((e) => e.type === 'user_input');
       expect(userInput).toBeDefined();
       expect(userInput!.content).toBe('你好世界');
@@ -135,16 +158,21 @@ describe('AnchorAnalyzer', () => {
       expect(repo.findByType('user_input')).toHaveLength(0);
     });
 
-    it('returns only repository entities when user_input already exists', () => {
+    it('returns only current user_input when multiple exist (filters history)', () => {
       const repo = new EntityRepositoryImpl();
-      const existingInput = makeEntity({ id: 'u1', type: 'user_input', content: 'existing' });
-      repo.add(existingInput);
+      // 旧的 user_input（历史任务）
+      const oldInput = makeEntity({ id: 'u_old', type: 'user_input', content: 'old', createdAt: 1000 });
+      // 新的 user_input（当前任务）
+      const newInput = makeEntity({ id: 'u_new', type: 'user_input', content: 'new', createdAt: 2000 });
+      repo.add(oldInput);
+      repo.add(newInput);
 
       const entities = analyzer.analyzeStartAnchor('new input', repo);
 
-      // 已有 user_input 时不再创建新的
-      expect(entities).toHaveLength(1);
-      expect(entities[0].id).toBe('u1');
+      // 只返回最近的 user_input（u_new），不返回旧的（u_old）
+      const userInputEntities = entities.filter((e) => e.type === 'user_input');
+      expect(userInputEntities).toHaveLength(1);
+      expect(userInputEntities[0].id).toBe('u_new');
     });
 
     it('returns user_input and system_stance when repository is empty', () => {
@@ -164,6 +192,22 @@ describe('AnchorAnalyzer', () => {
 
       // 不应写入仓库
       expect(repo.getAll()).toHaveLength(0);
+    });
+
+    it('includes user_profile (persistent across tasks)', () => {
+      const repo = new EntityRepositoryImpl();
+      const userInput = makeEntity({ id: 'u1', type: 'user_input', content: 'hello' });
+      const profile = makeEntity({ id: 'up1', type: 'user_profile', content: 'user likes concise answers' });
+      const oldToolResult = makeEntity({ id: 'tr1', type: 'tool_result', content: 'old' });
+      repo.add(userInput);
+      repo.add(profile);
+      repo.add(oldToolResult);
+
+      const entities = analyzer.analyzeStartAnchor('hello', repo);
+
+      // user_profile 应包含（持久化），tool_result 不应包含
+      expect(entities.map((e) => e.id)).toContain('up1');
+      expect(entities.map((e) => e.id)).not.toContain('tr1');
     });
   });
 

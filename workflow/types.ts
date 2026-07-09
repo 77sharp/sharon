@@ -121,6 +121,11 @@ export interface WorkflowContext {
   /** 流式模式最后的 finish_reason */
   lastFinishReason?: string;
 
+  /** 工具调用历史（去重用）：key = toolName + args 摘要，value = 结果 + 调用次数 */
+  toolCallHistory?: Map<string, { result: string; toolName: string; count: number }>;
+  /** 按工具名统计调用次数（防止单一工具被过度调用） */
+  toolCallCountByName?: Map<string, number>;
+
   // ======================================================================
   // 类型化回调字段（原 metadata 弱类型字段）
   // ======================================================================

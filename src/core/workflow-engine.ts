@@ -94,7 +94,7 @@ export class WorkflowEngine {
       systemPrompt: config?.systemPrompt || 'You are Sharon, a helpful AI assistant.',
       maxTokens: config?.maxTokens || 4096,
       temperature: config?.temperature || 0.7,
-      maxToolRounds: config?.maxToolRounds || 10,
+      maxToolRounds: config?.maxToolRounds || 5,
       memoryDir: config?.memoryDir,
       memoryEnabled: config?.memoryEnabled !== false,
       toolTimeout: config?.toolTimeout || 30000,
@@ -597,8 +597,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     const analyzerModule = this.getModule<AnchorAnalyzerModule>('anchor-analyzer');
     const analyzer = analyzerModule?.getAnalyzer();
     const startEntities: DataEntity[] = analyzer
-      ? analyzer.analyzeStartAnchor(userMessage, repository)
-      : [userInputEntity];
+      ? analyzer.analyzeStartAnchor(userMessage, repository, this.lastFinalOutput)
+      : [userInputEntity, systemStance, ...(this.lastFinalOutput ? [this.lastFinalOutput] : [])];
 
     // 6 步流程步骤 1：消费 predictedGoalEntities 作为目标锚点 0b
     let goalEntities: DataEntity[] = predictedGoalEntities;
@@ -849,7 +849,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       },
                     );
                     // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
-                    if (this.lastFinalOutput && anchor.id === altSub.start) {
+                    // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
+                    if (this.lastFinalOutput && _transition?.from === altSub.start) {
                       actx.inputs.push(this.lastFinalOutput);
                     }
                     return actx;
@@ -986,7 +987,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           );
           // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
           // 系统对于一次任务的结果情景状态锚点，是下一个任务的开始的情景状态锚点
-          if (this.lastFinalOutput && anchor.id === efsm.start) {
+          // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
+          if (this.lastFinalOutput && _transition?.from === efsm.start) {
             actx.inputs.push(this.lastFinalOutput);
           }
           return actx;

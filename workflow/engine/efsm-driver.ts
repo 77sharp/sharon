@@ -1,13 +1,13 @@
 /**
  * EFSM 状态机驱动器（理念 1：状态锚点流转；理念 6：失败回退 + 备用路径；理念 14：操作在转换中）
  *
- * driveEFSM 按 transitions + guard 驱动锚点流转（完全 transition-driven）：
- * 1. 进入当前锚点（仅作为状态检查点，由 createContext 构造空 AnchorContext）
- * 2. 查找进入当前锚点的 transition（incoming）
- * 3. 执行 incoming transition.action（承载 LLM 调用、工具执行、输出生成 —— 理念 14）
- * 4. 检查 goal 是否满足
- * 5. 选择首个 guard 通过的出边 transition
- * 6. 执行 outgoing transition.action（仅做状态跳转，真正的执行已在 incoming 完成）
+ * driveEFSM 按 transitions + guard 驱动锚点流转（理念14：路径是转换的主体）：
+ * 1. 进入当前锚点（仅作为状态检查点，不执行任务操作）
+ * 2. 检查 goal 是否满足（在任何 action 之前——可能上一转换已满足 goal）
+ * 3. 选择首个 guard 通过的出边 transition（起始锚点无 lastContext 时跳过 guard）
+ * 4. 创建目标锚点的 AnchorContext
+ * 5. 执行 transition.action（承载 LLM 调用、工具执行、输出生成 —— 操作在转换中完成）
+ * 6. 验证目标锚点状态（理念 15）
  * 7. 前进到 transition.to，循环直到 goal 满足
  *
  * 失败处理（理念 6）：
@@ -34,11 +34,12 @@ export interface DriveEFSMDeps {
   repository: EntityRepository;
   snapshots: Snapshot[];
   /**
-   * 创建 AnchorContext 的工厂函数（理念 14：锚点仅作状态检查点）
-   * 实际执行由 transition.action 完成
+   * 创建 AnchorContext 的工厂函数（理念 14：操作在转换中）
+   * 为目标锚点构造 context，供 transition.action 使用
+   * transition 参数供调用方判断来源（如 lastFinalOutput 注入条件）
    */
   createContext?: (anchor: Anchor, transition?: Transition) => Promise<AnchorContext> | AnchorContext;
-  /** 当前锚点完成（incoming action 已执行）后回调，用于快照持久化 */
+  /** 目标锚点完成（transition action 已执行）后回调，用于快照持久化 */
   onAnchorExecuted?: (anchorId: string, entities: DataEntity[]) => void | Promise<void>;
   /**
    * 失败时生成备用子 EFSM（理念 6）；返回 null 表示无备用路径
@@ -231,32 +232,81 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
       throw new Error(`EFSM driver: anchor "${currentId}" not found`);
     }
 
-    // 1. 查找进入当前锚点的 transition（incoming）
-    const incomingTransition = workingTransitions.find((t) => t.to === currentId);
-
-    // 理念 10 + 14：每个锚点维护 user_entity + system_stance_entity
-    // 锚点本身只描述状态，进入时构造空的 AnchorContext（仅状态检查点）
+    // 理念 14：锚点仅作为状态检查点，不执行任务操作
+    // 进入锚点时只做状态检查（goal 评估），操作由 outgoing transition 承载
     // eslint-disable-next-line no-console
     showConcept(10, 'progress', [
-      `进入锚点: ${anchor.id} (${anchor.name})`,
+      `进入锚点(状态检查点): ${anchor.id} (${anchor.name})`,
       `outputEntity 类型: ${anchor.outputEntity.type}`,
-      `availableTools: [${(anchor.outputEntity as any).availableTools?.join(', ') || '全部'}]`,
-    ], `${anchor.name} — 锚点进入`);
+    ], `${anchor.name} — 锚点进入（理念14：锚点不执行操作）`);
     onStatusChange?.(currentId, 'active');
 
-    // 2. 创建空的 AnchorContext（仅作为状态检查点；理念 14：锚点不执行任务操作）
+    // 1. 检查 goal（在任何 action 之前——可能上一转换已满足 goal）
+    const goalReached = await Promise.resolve(efsm.goal.evaluate(repository.getAll()));
+    if (goalReached) {
+      // eslint-disable-next-line no-console
+      showPhase('done', 'goal 已达成', `在锚点 ${anchor.id} 终止，driveEFSM 即将返回`, [
+        `lastOutput: ${lastOutput?.type} (id=${lastOutput?.id})`,
+        `usedAlternatePath: ${usedAlternatePath}`,
+      ]);
+      return { lastContext: lastContext!, lastOutput, goalReached: true, usedAlternatePath };
+    }
+
+    // 2. 选 outgoing transition（理念 14：路径是转换的主体）
+    const outgoing = workingTransitions.filter(
+      (t) => t.from === currentId && !failedIds.has(t.to),
+    );
+    if (outgoing.length === 0) {
+      return { lastContext: lastContext!, lastOutput, goalReached: false, usedAlternatePath };
+    }
+
+    // 起始锚点（无 lastContext）用空 context 评估 guard
+    // 非起始锚点用 lastContext（来自上一转换的目标 context，已有 output）评估 guard
+    let chosen: Transition | undefined;
+    if (!lastContext) {
+      // 起始锚点：用空 context 评估 guard（getOutput 返回 undefined）
+      // assembleEFSM 为起始锚点的 outgoing guard 设为 always-true，
+      // 因为起始锚点是状态检查点，无 output 可检查
+      const startGuardCtx = createDefaultContext(anchor);
+      chosen = await pickTransition(outgoing, startGuardCtx);
+    } else {
+      // guard 评估：lastContext 已有 output（由上一转换的 action 产出）
+      // 若 lastOutput 存在但 lastContext.getOutput() 为空（context 切换边界），
+      // 用 wrapper 让 guard 能看到 lastOutput
+      let guardCtx = lastContext;
+      if (lastOutput && !guardCtx.getOutput()) {
+        const realCtx = guardCtx;
+        const wrapper: AnchorContext = Object.create(realCtx);
+        wrapper.getOutput = () => lastOutput;
+        guardCtx = wrapper;
+      }
+      chosen = await pickTransition(outgoing, guardCtx);
+    }
+    if (!chosen) {
+      throw new Error(
+        `EFSM driver: no transition from "${currentId}" has a passing guard`,
+      );
+    }
+
+    // 3. 创建目标锚点的 AnchorContext（操作在转换中用目标 context 执行）
+    const destAnchor = workingAnchors.find((a) => a.id === chosen!.to);
+    if (!destAnchor) {
+      throw new Error(`EFSM driver: destination anchor "${chosen!.to}" not found`);
+    }
+
+    let destCtx: AnchorContext;
     try {
-      lastContext = createContext
-        ? await createContext(anchor, incomingTransition)
-        : createDefaultContext(anchor);
+      destCtx = createContext
+        ? await createContext(destAnchor, chosen)
+        : createDefaultContext(destAnchor);
     } catch (error) {
       // 理念 6：createContext 失败 → 回退 + 备用路径
       // eslint-disable-next-line no-console
       showConcept(6, 'rollback', [
-        `createContext 在锚点 ${anchor.id} 抛错: ${(error as Error).message}`,
+        `createContext 在目标锚点 ${destAnchor.id} 抛错: ${(error as Error).message}`,
         '回退到上一快照 + 触发 onFailureReplan 备用路径',
       ], '失败回退');
-      const r = await handleFailure(anchor, error, failureCtx);
+      const r = await handleFailure(destAnchor, error, failureCtx);
       if (r.handled && r.newCurrentId) {
         currentId = r.newCurrentId;
         usedAlternatePath = true;
@@ -266,82 +316,68 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
         ], '备用路径生效');
         continue;
       }
-      // handleFailure 在无备用路径时会重新抛出，理论上不会到这里
       throw error;
     }
 
-    // v1.2 修复：起始锚点（无 incoming）也需要执行 inner loop 产出 output，
-    // 否则 outgoing guard 永远失败。规则：
-    //   - 有 incoming：incoming action 跑 inner loop
-    //   - 无 incoming（起始锚点）：找该锚点的第一个 outgoing transition，
-    //     用它的 action 跑 inner loop（transition.action 已设计为幂等）
-    let activeTransition = incomingTransition;
-    if (!activeTransition) {
-      const firstOutgoing = workingTransitions.find((t) => t.from === currentId);
-      if (firstOutgoing) {
-        activeTransition = firstOutgoing;
-      }
-    }
-    if (activeTransition) {
-      try {
-        // eslint-disable-next-line no-console
-        showPhase('progress', `执行 transition ${activeTransition.from} → ${activeTransition.to}`,
-          'transition.action 触发 anchorInnerLoop 6 步流程 (receive→build→compact→call→tools→emit)', [
-            `transition.maxRounds = ${activeTransition.maxRounds}`,
-            `availableTools = [${activeTransition.availableTools.join(', ') || '全部'}]`,
-          ]);
-        lastContext = await activeTransition.action(lastContext);
-        // eslint-disable-next-line no-console
-        showPhase('progress', `transition 完成`, `${activeTransition.from} → ${activeTransition.to} action 已返回`, [
-          `output 已产出: ${lastContext.getOutput()?.type || '(fallback)'}`,
+    // 4. 执行 transition.action（理念 14：操作在转换中进行，用目标锚点 context）
+    //    action 跑 anchorInnerLoop 6 步流程，产出 output（provenance = 目标锚点 id）
+    try {
+      // eslint-disable-next-line no-console
+      showPhase('progress', `执行 transition ${chosen.from} → ${chosen.to}`,
+        'transition.action 触发 anchorInnerLoop 6 步流程 (receive→build→compact→call→tools→emit)', [
+          `transition.maxRounds = ${chosen.maxRounds}`,
+          `availableTools = [${chosen.availableTools.join(', ') || '全部'}]`,
         ]);
-      } catch (error) {
-        // 理念 6：action 失败 → 回退 + 备用路径
+      destCtx = await chosen.action(destCtx);
+      // eslint-disable-next-line no-console
+      showPhase('progress', `transition 完成`, `${chosen.from} → ${chosen.to} action 已返回`, [
+        `output 已产出: ${destCtx.getOutput()?.type || '(fallback)'}`,
+      ]);
+    } catch (error) {
+      // 理念 6：action 失败 → 回退 + 备用路径
+      // eslint-disable-next-line no-console
+      showConcept(6, 'failed', [
+        `transition ${chosen.from} → ${chosen.to} 抛错: ${(error as Error).message}`,
+        '回退到上一快照 + 触发 onFailureReplan',
+      ], 'Action 失败');
+      onStatusChange?.(chosen.to, 'failed');
+      const r = await handleFailure(destAnchor, error, failureCtx);
+      if (r.handled && r.newCurrentId) {
+        currentId = r.newCurrentId;
+        usedAlternatePath = true;
         // eslint-disable-next-line no-console
-        showConcept(6, 'failed', [
-          `transition ${activeTransition.from} → ${activeTransition.to} 抛错: ${(error as Error).message}`,
-          '回退到上一快照 + 触发 onFailureReplan',
-        ], 'Action 失败');
-        onStatusChange?.(currentId, 'failed');
-        const r = await handleFailure(anchor, error, failureCtx);
-        if (r.handled && r.newCurrentId) {
-          currentId = r.newCurrentId;
-          usedAlternatePath = true;
-          // eslint-disable-next-line no-console
-          showConcept(6, 'alternate', [
-            `splice 备用子 EFSM 完成，新 currentId = ${currentId}`,
-          ], '备用路径生效');
-          onStatusChange?.(currentId, 'alternate');
-          continue;
-        }
-        throw error;
+        showConcept(6, 'alternate', [
+          `splice 备用子 EFSM 完成，新 currentId = ${currentId}`,
+        ], '备用路径生效');
+        onStatusChange?.(currentId, 'alternate');
+        continue;
       }
+      throw error;
     }
-    // v1.2 修复：更新 lastOutput（来自 action 产出的 output）
-    lastOutput = lastContext.getOutput() ?? lastOutput;
 
-    // 理念 15：状态验证
-    // 在锚点进入并执行 action 后，验证当前锚点状态是否符合要求
-    // 验证失败 → 回退 + 备用路径（与 action 失败相同的处理路径）
-    if (verifyAnchor && activeTransition && activeTransition.verifiers.length > 0) {
+    lastOutput = destCtx.getOutput() ?? lastOutput;
+    lastContext = destCtx;
+
+    // 5. 验证目标锚点状态（理念 15）
+    if (verifyAnchor && chosen.verifiers.length > 0) {
       let verifyResult: { valid: boolean; reason?: string };
       try {
-        verifyResult = await verifyAnchor(activeTransition.verifiers, lastContext);
+        verifyResult = await verifyAnchor(chosen.verifiers, destCtx);
       } catch (verr) {
         verifyResult = { valid: false, reason: `验证器执行异常: ${(verr as Error).message}` };
       }
       if (!verifyResult.valid) {
         // eslint-disable-next-line no-console
         showConcept(15, 'failed', [
-          `锚点 "${currentId}" 状态验证失败`,
+          `目标锚点 "${chosen.to}" 状态验证失败`,
           `原因: ${verifyResult.reason || '未知'}`,
-          '验证器列表: ' + activeTransition.verifiers.join(', '),
+          '验证器列表: ' + chosen.verifiers.join(', '),
         ], '状态验证失败 → 回退 + 备用路径');
-        onStatusChange?.(currentId, 'failed', verifyResult);
+        onStatusChange?.(chosen.to, 'failed', verifyResult);
         const verifyError = new Error(
-          `状态验证失败 [${currentId}]: ${verifyResult.reason || '未知'}`,
+          `状态验证失败 [${chosen.to}]: ${verifyResult.reason || '未知'}`,
         );
-        const r = await handleFailure(anchor, verifyError, failureCtx);
+        const r = await handleFailure(destAnchor, verifyError, failureCtx);
         if (r.handled && r.newCurrentId) {
           currentId = r.newCurrentId;
           usedAlternatePath = true;
@@ -355,67 +391,16 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
       }
       // 验证通过
       showConcept(15, 'done', [
-        `锚点 "${currentId}" 状态验证通过`,
-        `验证器: ${activeTransition.verifiers.join(', ')}`,
+        `目标锚点 "${chosen.to}" 状态验证通过`,
+        `验证器: ${chosen.verifiers.join(', ')}`,
       ], '状态验证');
-      onStatusChange?.(currentId, 'done', verifyResult);
+      onStatusChange?.(chosen.to, 'done', verifyResult);
     }
 
-    await Promise.resolve(onAnchorExecuted?.(anchor.id, repository.getAll()));
+    // 6. 目标锚点完成，快照持久化
+    await Promise.resolve(onAnchorExecuted?.(destAnchor.id, repository.getAll()));
 
-    // 5. 检查 goal
-    const goalReached = await Promise.resolve(efsm.goal.evaluate(repository.getAll()));
-    if (goalReached) {
-      // eslint-disable-next-line no-console
-      showPhase('done', 'goal 已达成', `在锚点 ${anchor.id} 终止，driveEFSM 即将返回`, [
-        `lastOutput: ${lastOutput?.type} (id=${lastOutput?.id})`,
-        `usedAlternatePath: ${usedAlternatePath}`,
-      ]);
-      return { lastContext, lastOutput, goalReached: true, usedAlternatePath };
-    }
-
-    // 6. 选 outgoing transition
-    const outgoing = workingTransitions.filter(
-      (t) => t.from === currentId && !failedIds.has(t.to),
-    );
-    if (outgoing.length === 0) {
-      return { lastContext, lastOutput, goalReached: false, usedAlternatePath };
-    }
-
-    // v1.2 修复：跨锚点 guard 评估
-    // 锚点的 outgoing guard 通常依赖前一个锚点的 output（如 "ctx.getOutput() exists"）。
-    // createContext 每次创建新 ctx（output 字段为空），但语义上前一个锚点的 output
-    // 已经存在。这里用一个 wrapper 让 guard 评估时能看到 lastOutput，而不影响
-    // 实际 ctx（避免污染 action 的 setOutput 副作用）。
-    let guardCtx = lastContext!;
-    if (lastOutput && !guardCtx.getOutput()) {
-      const realCtx = guardCtx;
-      const wrapper: AnchorContext = Object.create(realCtx);
-      wrapper.getOutput = () => lastOutput;
-      guardCtx = wrapper;
-    }
-    const chosen = await pickTransition(outgoing, guardCtx);
-    if (!chosen) {
-      throw new Error(
-        `EFSM driver: no transition from "${currentId}" has a passing guard`,
-      );
-    }
-
-    // outgoing transition 的 action 已被 incoming 阶段执行过（该 action 跑 inner loop
-    // 并产出 output），此处不再重复调用。直接推进 currentId 到下一个锚点。
-    // 但若 action 仍被调用了（如 placeholder 工厂或 splice 后的占位 action），
-    // 仍需调一次以触发可能的副作用（实际上 createTransitionActionFactory 设计为幂等）。
-    try {
-      lastContext = await chosen.action(lastContext);
-    } catch (error) {
-      const r = await handleFailure(anchor, error, failureCtx);
-      if (r.handled && r.newCurrentId) {
-        currentId = r.newCurrentId;
-        usedAlternatePath = true;
-        continue;
-      }
-      throw error;
-    }
+    // 7. 前进到目标锚点（下一轮循环将在目标锚点检查 goal）
     currentId = chosen.to;
   }
 

@@ -124,6 +124,116 @@ function parseSkillCalls(text: string): Array<{ name: string; args: string }> {
   return skills;
 }
 
+/**
+ * 生成工具调用去重键
+ * 对参数进行规范化（排序键、trim 字符串值），使相似调用产生相同键
+ */
+function makeToolKey(toolName: string, args: Record<string, unknown>): string {
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args).sort(([a], [b]) => a.localeCompare(b))) {
+    if (typeof value === 'string') {
+      normalized[key] = value.trim().toLowerCase();
+    } else {
+      normalized[key] = value;
+    }
+  }
+  return `${toolName}:${JSON.stringify(normalized)}`;
+}
+
+/**
+ * 获取共享的工具调用历史 Map（存储在 entityRepository 上，跨 transition 共享）
+ */
+function getSharedToolCallHistory(ctx: WorkflowContext): Map<string, { result: string; toolName: string; count: number }> {
+  const repo = ctx.entityRepository as unknown as { _sharedToolCallHistory?: Map<string, { result: string; toolName: string; count: number }> };
+  if (!repo._sharedToolCallHistory) {
+    repo._sharedToolCallHistory = new Map();
+  }
+  ctx.toolCallHistory = repo._sharedToolCallHistory;
+  return repo._sharedToolCallHistory;
+}
+
+/**
+ * 检查并记录工具调用历史，返回是否为重复调用
+ * @returns 如果是重复调用，返回之前的结果 + 重复次数；否则返回 null
+ */
+function checkToolDuplicate(
+  ctx: WorkflowContext,
+  toolName: string,
+  args: Record<string, unknown>,
+): { result: string; toolName: string; count: number } | null {
+  const history = getSharedToolCallHistory(ctx);
+  const key = makeToolKey(toolName, args);
+  const previous = history.get(key);
+  if (previous) {
+    return { ...previous, count: previous.count + 1 };
+  }
+  return null;
+}
+
+/** 记录工具调用到历史 */
+function recordToolCall(
+  ctx: WorkflowContext,
+  toolName: string,
+  args: Record<string, unknown>,
+  result: string,
+): void {
+  const history = getSharedToolCallHistory(ctx);
+  const key = makeToolKey(toolName, args);
+  const existing = history.get(key);
+  history.set(key, {
+    result,
+    toolName,
+    count: existing ? existing.count + 1 : 1,
+  });
+}
+
+/**
+ * 检查是否有工具被连续去重多次（LLM 卡在重复调用循环中）
+ * @returns 如果某工具被去重 2 次以上，返回 true 表示应强制退出工具循环
+ */
+function isStuckInDuplicateLoop(ctx: WorkflowContext): boolean {
+  if (!ctx.toolCallHistory) return false;
+  for (const entry of ctx.toolCallHistory.values()) {
+    if (entry.count >= 3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 同一工具名的最大调用次数（超过此值后阻止继续调用） */
+const MAX_CALLS_PER_TOOL = 3;
+
+/**
+ * 获取共享的工具调用计数 Map（存储在 entityRepository 上，跨 transition 共享）
+ * 因为每个 transition 创建新的 WorkflowContext，所以必须用共享的 repository 来存储计数
+ */
+function getSharedToolCallCount(ctx: WorkflowContext): Map<string, number> {
+  const repo = ctx.entityRepository as unknown as { _sharedToolCallCount?: Map<string, number> };
+  if (!repo._sharedToolCallCount) {
+    repo._sharedToolCallCount = new Map();
+  }
+  // 同步到 ctx 以便 isStuckInDuplicateLoop 也能访问
+  ctx.toolCallCountByName = repo._sharedToolCallCount;
+  return repo._sharedToolCallCount;
+}
+
+/**
+ * 检查工具是否已达调用次数上限
+ * @returns true 表示已达上限，应阻止调用
+ */
+function isToolCallLimitReached(ctx: WorkflowContext, toolName: string): boolean {
+  const counts = getSharedToolCallCount(ctx);
+  const count = counts.get(toolName) ?? 0;
+  return count >= MAX_CALLS_PER_TOOL;
+}
+
+/** 增加工具调用计数 */
+function incrementToolCallCount(ctx: WorkflowContext, toolName: string): void {
+  const counts = getSharedToolCallCount(ctx);
+  counts.set(toolName, (counts.get(toolName) ?? 0) + 1);
+}
+
 export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   const toolModule = ctx.getModule<ToolModule>('tools');
   const skill = ctx.getModule<SkillModule>('skill');
@@ -164,11 +274,63 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
       } catch {
         args = { raw: tc.function.arguments };
       }
+
+      // 去重检查：如果相同工具+参数已调用过，跳过执行，返回之前的结果
+      const duplicate = checkToolDuplicate(ctx, tc.function.name, args);
+      if (duplicate) {
+        const dedupMsg = JSON.stringify({
+          warning: `STOP! You already called ${tc.function.name} ${duplicate.count} time(s) with the same arguments. DO NOT call ${tc.function.name} again. You MUST either: (1) call a DIFFERENT tool (e.g. write_file if you need to save results), or (2) provide your final text response now. Previous result: ${duplicate.result.substring(0, 500)}...`,
+          previous_result: duplicate.result,
+          duplicate_count: duplicate.count,
+        });
+        // 不调用 onToolCallStart/onToolResult（这不是真正的工具调用）
+        sessionManager.addMessage(createToolResultMessage(tc.id, dedupMsg));
+        if (ctx.anchorContext) {
+          ctx.anchorContext.addEntity(createDataEntity({
+            id: tc.id,
+            type: 'tool_result',
+            content: { deduplicated: true, previous_result: duplicate.result },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `${tc.function.name}:dedup` },
+            dependencies: [],
+            summary: `Deduplicated tool call: ${tc.function.name}`,
+          }));
+        }
+        // 更新历史中的计数
+        recordToolCall(ctx, tc.function.name, args, duplicate.result);
+        continue;
+      }
+
+      // 按工具名限制调用次数（防止单一工具被过度调用，如 web_search 12 次）
+      if (isToolCallLimitReached(ctx, tc.function.name)) {
+        const limitMsg = JSON.stringify({
+          warning: `Tool ${tc.function.name} has reached its maximum call limit (${MAX_CALLS_PER_TOOL} times). You CANNOT call ${tc.function.name} again. You MUST use a DIFFERENT tool or provide your final text response now.`,
+        });
+        // 不调用 onToolCallStart/onToolResult（这不是真正的工具调用）
+        sessionManager.addMessage(createToolResultMessage(tc.id, limitMsg));
+        if (ctx.anchorContext) {
+          ctx.anchorContext.addEntity(createDataEntity({
+            id: tc.id,
+            type: 'tool_result',
+            content: { blocked: true, reason: `Tool ${tc.function.name} call limit reached` },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `${tc.function.name}:limit` },
+            dependencies: [],
+            summary: `Tool call blocked: ${tc.function.name} limit reached`,
+          }));
+        }
+        ctx.hasToolCalls = true;
+        continue;
+      }
+
+      incrementToolCallCount(ctx, tc.function.name);
+
       onToolCallStart?.(tc.function.name, args);
       const result = await toolManager.execute(tc.function.name, args, execOptions);
       const resultStr = result.success
         ? JSON.stringify(result.data)
         : JSON.stringify({ error: result.error, retryable: result.retryable });
+
+      // 记录到历史（用于后续去重）
+      recordToolCall(ctx, tc.function.name, args, resultStr);
 
       onToolResult?.(tc.function.name, result.success ? result.data : { error: result.error });
       const toolMsg = createToolResultMessage(tc.id, resultStr);
@@ -213,12 +375,64 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
         }
       }
 
+      // 去重检查（文本格式工具调用）
+      const duplicate = checkToolDuplicate(ctx, tc.name, convertedArgs);
+      if (duplicate) {
+        const dedupMsg = JSON.stringify({
+          warning: `STOP! You already called ${tc.name} ${duplicate.count} time(s) with the same arguments. DO NOT call ${tc.name} again. You MUST either: (1) call a DIFFERENT tool (e.g. write_file if you need to save results), or (2) provide your final text response now. Previous result: ${duplicate.result.substring(0, 500)}...`,
+          previous_result: duplicate.result,
+          duplicate_count: duplicate.count,
+        });
+        const dedupId = `text_${tc.name}_dedup_${Date.now()}`;
+        // 不调用 onToolCallStart/onToolResult
+        sessionManager.addMessage(createToolResultMessage(dedupId, dedupMsg));
+        if (ctx.anchorContext) {
+          ctx.anchorContext.addEntity(createDataEntity({
+            id: dedupId,
+            type: 'tool_result',
+            content: { deduplicated: true, previous_result: duplicate.result },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `${tc.name}:dedup` },
+            dependencies: [],
+            summary: `Deduplicated tool call: ${tc.name}`,
+          }));
+        }
+        recordToolCall(ctx, tc.name, convertedArgs, duplicate.result);
+        continue;
+      }
+
+      // 按工具名限制调用次数（文本格式工具调用）
+      if (isToolCallLimitReached(ctx, tc.name)) {
+        const limitMsg = JSON.stringify({
+          warning: `Tool ${tc.name} has reached its maximum call limit (${MAX_CALLS_PER_TOOL} times). You CANNOT call ${tc.name} again. You MUST use a DIFFERENT tool or provide your final text response now.`,
+        });
+        const limitId = `text_${tc.name}_limit_${Date.now()}`;
+        // 不调用 onToolCallStart/onToolResult
+        sessionManager.addMessage(createToolResultMessage(limitId, limitMsg));
+        if (ctx.anchorContext) {
+          ctx.anchorContext.addEntity(createDataEntity({
+            id: limitId,
+            type: 'tool_result',
+            content: { blocked: true, reason: `Tool ${tc.name} call limit reached` },
+            provenance: { anchorId: ctx.anchorContext.anchor.id, tool: `${tc.name}:limit` },
+            dependencies: [],
+            summary: `Tool call blocked: ${tc.name} limit reached`,
+          }));
+        }
+        ctx.hasToolCalls = true;
+        continue;
+      }
+
+      incrementToolCallCount(ctx, tc.name);
+
       const textToolId = `text_${tc.name}_${Date.now()}`;
       onToolCallStart?.(tc.name, convertedArgs);
       const result = await toolManager.execute(tc.name, convertedArgs, execOptions);
       const resultStr = result.success
         ? JSON.stringify(result.data)
         : JSON.stringify({ error: result.error });
+
+      // 记录到历史
+      recordToolCall(ctx, tc.name, convertedArgs, resultStr);
 
       onToolResult?.(tc.name, result.success ? result.data : { error: result.error });
       const toolMsg = createToolResultMessage(textToolId, resultStr);
@@ -310,6 +524,26 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
   // 同步 sessionMessages
   ctx.sessionMessages = sessionManager.getMessages();
+
+  // 卡在重复循环中检测：如果某工具被去重 3 次以上，说明 LLM 卡在循环中，强制退出
+  if (ctx.hasToolCalls && isStuckInDuplicateLoop(ctx)) {
+    const stuckMsg = JSON.stringify({
+      warning: 'Tool-call loop terminated: You repeatedly called the same tool with the same arguments. You MUST now provide your final text response. Do NOT call any more tools.',
+    });
+    const stuckId = `stuck_notice_${Date.now()}`;
+    sessionManager.addMessage(createToolResultMessage(stuckId, stuckMsg));
+    if (ctx.anchorContext) {
+      ctx.anchorContext.addEntity(createDataEntity({
+        id: stuckId,
+        type: 'tool_result',
+        content: { warning: 'Tool-call loop terminated due to repeated duplicate calls' },
+        provenance: { anchorId: ctx.anchorContext.anchor.id, tool: 'system:stuck_notice' },
+        dependencies: [],
+        summary: 'Tool-call loop terminated: stuck in duplicate calls',
+      }));
+    }
+    return { action: 'continue' };
+  }
 
   // 轮次限制：每执行一轮工具调用，roundCount++；达到 maxRounds 时强制跳出工具循环
   // 让 LLM 进入下一轮前必须给出最终文本响应（由 call-api 阶段的下一次 LLM 调用处理）。

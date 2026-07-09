@@ -99,12 +99,12 @@ describe('AnchorPlannerModule', () => {
     expect(efsm.transitions[0].to).toBe(efsm.anchors[1].id);
     expect(efsm.goal).toBeDefined();
     expect(typeof efsm.goal.evaluate).toBe('function');
-    // goal 检查起始锚点(1a)的 output（inner loop 在 1a 执行并产出 draft_output）
+    // goal 检查终端锚点(1b)的 output（transition action 用 1b 的 context 执行）
     const out: DataEntity = {
       id: 'o1',
       type: 'draft_output',
       content: 'hi',
-      provenance: { anchorId: efsm.anchors[0].id, llm: true },
+      provenance: { anchorId: efsm.anchors[1].id, llm: true },
       verified: false,
       dependencies: [],
       createdAt: Date.now(),
