@@ -53,7 +53,7 @@ export interface ParseUserInputResult {
   inferredGoal?: DataEntity;
   /** 上一轮 final_output（理念 1：结果锚点显式注入下次 start） */
   previousFinalOutput?: DataEntity;
-  /** 目标锚点预测的实体列表（来自 AnchorAnalyzer.predictGoalAnchor） */
+  /** 目标锚点预测的实体列表（来自 AnchorAnalyzer.predictGoalState） */
   predictedGoalEntities: DataEntity[];
 }
 
@@ -177,7 +177,8 @@ export class EntityParser {
     }
 
     // 预测目标锚点实体（理念 9：锚点有限状态机目标锚点预测）
-    const predictedGoalEntities = await this.anchorAnalyzer.predictGoalAnchor(input, repository.getAll());
+    // Part I Task 2：使用 predictGoalState 替代 predictGoalAnchor（状态 vs 需求语义化）
+    const predictedGoalEntities = await this.anchorAnalyzer.predictGoalState(input, repository.getAll());
 
     return { userInput, systemStance, inferredGoal, previousFinalOutput, predictedGoalEntities };
   }

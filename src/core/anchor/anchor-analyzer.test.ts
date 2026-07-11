@@ -1,6 +1,8 @@
 /**
  * AnchorAnalyzer 单元测试
  * 覆盖 analyzeAnchor / analyzeStartAnchor / predictGoalAnchor 三种分析方法
+ * Part I Task 2：覆盖 captureStateFor / captureStartState / predictGoalState 新方法名
+ *   + 验证新旧方法语义一致
  */
 
 import { describe, it, expect } from 'vitest';
@@ -286,6 +288,65 @@ describe('AnchorAnalyzer', () => {
         expect(e.verified).toBe(false);
         expect(e.dependencies).toEqual([]);
       }
+    });
+  });
+
+  // ====================================================================
+  // Part I Task 2：新方法名（captureStateFor / captureStartState /
+  // predictGoalState）+ 与旧方法语义一致验证
+  // ====================================================================
+
+  describe('captureStateFor (Part I Task 2 语义化别名)', () => {
+    it('produces same shape as analyzeAnchor', () => {
+      const outputReq = makeRequirement({ type: 'document', subtype: 'outline', description: 'outline doc' });
+      const anchor = makeAnchor({
+        id: 'a1',
+        inputEntities: [
+          makeRequirement({ type: 'user_input', description: 'user query' }),
+          makeRequirement({ type: 'tool_result', description: 'tool result', mustExist: false }),
+        ],
+      });
+
+      const oldResult = analyzer.analyzeAnchor(anchor, outputReq);
+      const newResult = analyzer.captureStateFor(anchor, outputReq);
+
+      expect(newResult.inputEntities.length).toBe(oldResult.inputEntities.length);
+      expect(newResult.outputEntities.length).toBe(oldResult.outputEntities.length);
+      expect(newResult.inputEntities[0].type).toBe(oldResult.inputEntities[0].type);
+      expect(newResult.outputEntities[0].type).toBe(oldResult.outputEntities[0].type);
+    });
+  });
+
+  describe('captureStartState (Part I Task 2 语义化别名)', () => {
+    it('produces same entities as analyzeStartAnchor on empty repo', () => {
+      const repo = new EntityRepositoryImpl();
+      const oldEntities = analyzer.analyzeStartAnchor('hello', repo);
+      const newEntities = analyzer.captureStartState('hello', repo);
+      expect(newEntities.map((e) => e.type).sort()).toEqual(oldEntities.map((e) => e.type).sort());
+    });
+
+    it('produces same entities as analyzeStartAnchor with previousFinalOutput', () => {
+      const repo = new EntityRepositoryImpl();
+      const prevFinal: DataEntity = makeEntity({
+        id: 'prev-1',
+        type: 'final_output',
+        content: 'previous',
+        summary: 'previous final',
+      });
+      const oldEntities = analyzer.analyzeStartAnchor('hello', repo, prevFinal);
+      const newEntities = analyzer.captureStartState('hello', repo, prevFinal);
+      expect(newEntities.length).toBe(oldEntities.length);
+      // previousFinalOutput 必须包含
+      expect(newEntities.some((e) => e.id === prevFinal.id)).toBe(true);
+    });
+  });
+
+  describe('predictGoalState (Part I Task 2 语义化别名)', () => {
+    it('produces same predictions as predictGoalAnchor', async () => {
+      const oldGoals = await analyzer.predictGoalAnchor('总结这篇文章', []);
+      const newGoals = await analyzer.predictGoalState('总结这篇文章', []);
+      expect(newGoals.length).toBe(oldGoals.length);
+      expect(newGoals.map((e) => e.type).sort()).toEqual(oldGoals.map((e) => e.type).sort());
     });
   });
 });

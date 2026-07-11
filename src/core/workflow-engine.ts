@@ -760,7 +760,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     // 6 步流程步骤 1：分析起始锚点 0a + 预测目标锚点 0b
     showStep(1, 'start', [
       'EntityParser.parseUserInput 解析用户输入为数据实体',
-      'AnchorAnalyzer.predictGoalAnchor 预测任务完成后的目标锚点',
+      'AnchorAnalyzer.predictGoalState 预测任务完成后的目标锚点状态',
     ]);
 
     // 复用 EntityModule 持有的仓库（fs 持久化 + 跨 turn 状态）
@@ -776,16 +776,18 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       );
 
     // 6 步流程步骤 2：用情景状态锚点分析器分析起始锚点 0a
+    // Part I Task 2：使用 captureStartState 替代 analyzeStartAnchor（状态 vs 需求语义化）
     const analyzerModule = this.getModule<AnchorAnalyzerModule>('anchor-analyzer');
     const analyzer = analyzerModule?.getAnalyzer();
     const startEntities: DataEntity[] = analyzer
-      ? analyzer.analyzeStartAnchor(userMessage, repository, this.lastFinalOutput)
+      ? analyzer.captureStartState(userMessage, repository, this.lastFinalOutput)
       : [userInputEntity, systemStance, ...(this.lastFinalOutput ? [this.lastFinalOutput] : [])];
 
     // 6 步流程步骤 1：消费 predictedGoalEntities 作为目标锚点 0b
+    // Part I Task 2：使用 predictGoalState 替代 predictGoalAnchor
     let goalEntities: DataEntity[] = predictedGoalEntities;
     if (goalEntities.length === 0 && analyzer) {
-      goalEntities = await analyzer.predictGoalAnchor(userMessage, startEntities);
+      goalEntities = await analyzer.predictGoalState(userMessage, startEntities);
     }
 
     // 展示：理念 1 + 理念 9 - 解析出 0a 和 0b
