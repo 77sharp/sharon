@@ -129,6 +129,7 @@ function createDefaultContext(anchor: Anchor): AnchorContext {
     getInputEntities: () => [],
     getIntermediateEntities: () => [],
     getOutput: () => undefined,
+    getPreStanceOutput: () => undefined,
     incrementRound: () => {},
     resetOutput: () => {},
     addEntity: () => {},

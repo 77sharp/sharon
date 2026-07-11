@@ -145,7 +145,13 @@ export class ContextBuilderModule implements IModule {
       ? `\n\n# Stance\n${typeof systemStance.content === 'string' ? systemStance.content : JSON.stringify(systemStance.content)}`
       : '';
 
-    const system = baseSystem + guidance + stanceDirective;
+    // Part II Task 22 治本 C：Transition Context Header
+    // 让 LLM 在累积上下文（来自前段 transition）面前，明确知道"现在该做什么"。
+    // 实测：7 段路径时 LLM 迷失原始任务目标（filem↔tool_result 反复横跳），
+    // 关键原因是没有清晰的"当前段目标"信号。
+    const transitionContext = this.buildTransitionContextHeader(transition, anchor);
+
+    const system = baseSystem + transitionContext + guidance + stanceDirective;
 
     // 4. 按 importance 排序实体
     const repoLike = {
@@ -167,6 +173,36 @@ export class ContextBuilderModule implements IModule {
     }
 
     return { system, messages };
+  }
+
+  /**
+   * 构建 Transition Context Header（Part II Task 22 治本 C）
+   *
+   * 在 LLM 系统提示词中注入"当前 transition 上下文"区块，让模型在面对累积的
+   * session 消息（前段 transition 的工具结果 + assistant 回复）时，
+   * 仍能明确知道"现在该做什么"。
+   *
+   * 包含 4 个关键信号：
+   * 1. INPUT 类型（transition.inputEntity）
+   * 2. OUTPUT 类型（transition.outputEntity）
+   * 3. 可用工具列表（transition.availableTools）
+   * 4. 关键提示：忽略前段累积的无关上下文，专注当前段目标
+   *
+   * 实测：7 段路径时 LLM 迷失原始任务目标（file↔tool_result 反复横跳），
+   * 主要原因是没有清晰的"当前段目标"信号——这正是本方法要解决的。
+   */
+  private buildTransitionContextHeader(transition: Transition, anchor: Anchor): string {
+    const inputDesc = transition.inputEntity?.type || 'unknown';
+    const outputDesc = transition.outputEntity?.type || 'unknown';
+    const tools = transition.availableTools?.length
+      ? transition.availableTools.join(', ')
+      : '(none — intrinsic)';
+    const anchorLabel = anchor.name || '?';
+
+    // 精简版本（Part II Task 22：保持头部简短以保留 token 预算给实际上下文）
+    return `\n\n# Transition ${anchorLabel}\n` +
+      `INPUT: ${inputDesc} | OUTPUT: ${outputDesc} | TOOLS: ${tools} | ROUNDS: ${transition.maxRounds ?? 5}\n` +
+      `Focus on THIS input→output. Earlier messages are reference only. Use ONLY the listed tools.`;
   }
 
   /** 将一组实体组装为 API 消息序列（无预算裁剪，供简单场景使用） */

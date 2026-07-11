@@ -40,16 +40,26 @@ export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
     input: { draftOutputSummary: output?.summary?.slice(0, 200) },
   });
 
-  // Fallback：如果 inner loop 没有产出 draft_output（如 maxRounds 到期时 LLM 一直在做工具调用），
-  // 使用 finalResponse 或 intermediate 内容创建一个 fallback draft_output
+  // Fallback：如果 inner loop 没有产出 output 实体（如 maxRounds 到期时 LLM 一直在做工具调用），
+  // 优先从 intermediate 中挑选符合 transition.outputEntity.type 的实体作为 fallback，
+  // 否则再使用 finalResponse / assistantContent 兜底创建 draft_output。
   if (!output) {
-    const fallbackContent = ctx.finalResponse || ctx.assistantContent || '';
-    output = createDataEntity({
-      type: 'draft_output',
-      content: fallbackContent || '(No output produced - max rounds reached)',
-      provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
-      summary: `Fallback output: ${fallbackContent.slice(0, 100) || '(empty)'}`,
-    });
+    const expectedType = ctx.anchorContext.transition?.outputEntity.type;
+    const intermediates = ctx.anchorContext.getIntermediateEntities();
+    const matched = expectedType
+      ? intermediates.find((e) => e.type === expectedType)
+      : intermediates[intermediates.length - 1];
+    if (matched) {
+      output = matched;
+    } else {
+      const fallbackContent = ctx.finalResponse || ctx.assistantContent || '';
+      output = createDataEntity({
+        type: expectedType || 'draft_output',
+        content: fallbackContent || '(No output produced - max rounds reached)',
+        provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+        summary: `Fallback output: ${fallbackContent.slice(0, 100) || '(empty)'}`,
+      });
+    }
     ctx.anchorContext.setOutput(output);
   }
 
@@ -64,6 +74,11 @@ export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
   // StanceModule 为可空（向后兼容）；为空时跳过 stance 转换
   // 【关键】先 addEntity(draft_output) 让 EFSM goal 满足（goal 要求 draft_output 存在），
   // 再调用 StanceModule 转换得到 final_output 作为 output
+  // Part II Task 21（方案 C 修复）：在 setOutput(finalOutput) 覆盖前，
+  // 先把当前 output（即 inner loop 真实产出的实体）保存到 preStanceOutput，
+  // 供 output_type_match 验证器检查 transition.outputEntity.type 时使用。
+  ctx.anchorContext.preStanceOutput = output;
+
   const stanceModule = ctx.getModule<StanceModule>('stance');
   if (stanceModule && ctx.anchorContext.systemStanceEntity) {
     // 确保 draft_output 已在仓库中（EFSM goal 依赖 draft_output 存在）

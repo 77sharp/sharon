@@ -213,27 +213,45 @@ export class VerifierModule implements IModule {
       },
     });
 
-    // 3. output_type_match：验证 output 类型与 transition.outputEntity.type 匹配
+    // 3. output_type_match：验证产物类型与 transition.outputEntity.type 匹配
     //    理念 14：outputEntity 已从 Anchor 迁移到 Transition
-    //    注意：inner loop (anchorInnerLoop) 总是产出 draft_output 作为最终输出类型，
-    //    即使 transition 期望的是 tool_result 或其他类型。因此 draft_output 始终视为有效。
-    //    只有当 output 类型既不是期望类型也不是 draft_output 时才判定不匹配。
+    //    Part II Task 21（方案 C 修复）：检查 inner loop 真实产出的实体类型，
+    //    而不是 post-stance 的 final_output。emit-and-stance 总是把 output 转成
+    //    final_output，会让验证永远失败。检查顺序：
+    //      1) intermediate 中是否有 expectedType 类型的实体（inner loop 工具调用产物）
+    //      2) preStanceOutput（emit-and-stance 转换前的实体）
+    //      3) output（兜底）
+    //    draft_output 与 final_output 作为"任意 transition 通用产物"始终视为有效。
     this.register({
       name: 'output_type_match',
-      description: '验证 output 实体类型与 transition.outputEntity.type 匹配（draft_output 始终有效）',
+      description: '验证产物类型与 transition.outputEntity.type 匹配（intermediate + pre-stance 优先，draft/final 始终有效）',
       verify: (ctx: AnchorContext): VerifierResult => {
-        const output = ctx.getOutput();
-        if (!output) {
+        const expectedType = ctx.transition?.outputEntity.type;
+        if (!expectedType) {
+          return { valid: true }; // 起始锚点（无 transition）跳过
+        }
+        // 1) intermediate 中查找 expectedType
+        const intermediates = ctx.getIntermediateEntities();
+        const matched = intermediates.find((e) => e.type === expectedType);
+        if (matched) {
+          return { valid: true };
+        }
+        // 2) preStanceOutput / output 兜底
+        const preOutput = ctx.getPreStanceOutput?.() ?? ctx.getOutput();
+        if (!preOutput) {
           return { valid: false, reason: '无 output 实体' };
         }
-        const expectedType = ctx.transition?.outputEntity.type;
-        // 无 transition（起始锚点）或 draft_output（inner loop 通用输出）始终视为有效
-        if (!expectedType || output.type === 'draft_output' || output.type === expectedType) {
+        // draft_output / final_output 视为通用通过（任何 transition 都可接受）
+        if (preOutput.type === 'draft_output' || preOutput.type === 'final_output') {
+          return { valid: true };
+        }
+        // 精确类型匹配
+        if (preOutput.type === expectedType) {
           return { valid: true };
         }
         return {
           valid: false,
-          reason: `output 类型不匹配: 期望 ${expectedType}, 实际 ${output.type}`,
+          reason: `产物类型不匹配: 期望 ${expectedType}, 实际 ${preOutput.type}（intermediate 中也无 ${expectedType}）`,
         };
       },
     });

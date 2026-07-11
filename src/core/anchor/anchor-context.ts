@@ -46,6 +46,11 @@ export class AnchorContextImpl implements AnchorContext {
   inputs: DataEntity[];
   intermediate: DataEntity[] = [];
   output?: DataEntity;
+  /**
+   * Stance 转换前的输出实体（Part II Task 21，方案 C）
+   * 由 emit-and-stance 步骤在 setOutput(finalOutput) 覆盖前设置
+   */
+  preStanceOutput?: DataEntity;
   /** 该锚点对应的用户实体（理念 10） */
   userEntity: DataEntity;
   /** 该锚点对应的系统立场实体（理念 10） */
@@ -166,6 +171,14 @@ export class AnchorContextImpl implements AnchorContext {
   /** 获取输出实体 */
   getOutput(): DataEntity | undefined {
     return this.output;
+  }
+
+  /**
+   * 获取 stance 转换前的输出实体（Part II Task 21，方案 C）
+   * 若不存在则回退到 getOutput()
+   */
+  getPreStanceOutput(): DataEntity | undefined {
+    return this.preStanceOutput ?? this.output;
   }
 
   /** 增加轮次计数 */

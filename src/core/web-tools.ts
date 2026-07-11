@@ -271,8 +271,9 @@ export const webTools = {
     description:
       'Search the web using multiple search engines (DuckDuckGo, Bing, Baidu). ' +
       'Automatically falls back to alternative engines if one fails. ' +
-      'Returns a list of search results with titles, URLs, and snippets. ' +
-      'Use this to find information on the internet when you need current data, facts, or references.',
+      'Returns a list of search results with titles, URLs, and snippets (a tool_result entity). ' +
+      'Use this to find INFORMATION on the internet when you need current data, facts, or references. ' +
+      'Do NOT use this to download files — use execute_shell_command with curl/wget for downloads (produces a file entity).',
     produces: ['tool_result'],
     consumes: ['user_input'],
     parameters: {

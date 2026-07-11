@@ -204,8 +204,16 @@ export interface AnchorContext {
   inputs: DataEntity[];
   /** 本锚点已产生的中间实体 */
   intermediate: DataEntity[];
-  /** 本锚点产出的最终实体 */
+  /** 本锚点产出的最终实体（post-stance，已应用立场转换，类型通常为 final_output） */
   output?: DataEntity;
+  /**
+   * Stance 转换前的输出实体（Part II Task 21，方案 C 修复）
+   *
+   * emit-and-stance 步骤会把 draft_output → final_output 并 setOutput 覆盖原 output，
+   * 导致 transition.outputEntity.type 验证失去真实产物信息（永远拿到 final_output）。
+   * 此字段保留 stance 转换前的实体供验证器检查，确保验证看到的是 inner loop 真实产出的类型。
+   */
+  preStanceOutput?: DataEntity;
   /** 该锚点对应的用户实体（理念 10：每个锚点拥有各自的用户实体） */
   userEntity: DataEntity;
   /** 该锚点对应的系统立场实体（理念 10：每个锚点拥有各自的系统实体） */
@@ -235,6 +243,12 @@ export interface AnchorContext {
 
   /** 获取输出实体 */
   getOutput(): DataEntity | undefined;
+
+  /**
+   * 获取 stance 转换前的输出实体（Part II Task 21，方案 C）
+   * 若不存在则回退到 getOutput()
+   */
+  getPreStanceOutput(): DataEntity | undefined;
 
   /** 增加轮次计数 */
   incrementRound(): void;

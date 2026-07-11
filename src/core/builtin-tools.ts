@@ -60,8 +60,8 @@ export const builtInTools = {
    */
   executeShellCommand: {
     name: 'execute_shell_command',
-    description: 'Execute a shell command and return its output. Use this for file operations, downloading files (curl/wget), creating directories (mkdir), running scripts, and any system command.',
-    produces: ['tool_result'],
+    description: 'Execute a shell command and return its output. Use this for system commands, file operations, downloading files (curl/wget to disk produces a file entity), creating directories (mkdir), running scripts, and any shell command. Use curl/wget for downloads — the result is a file. Use other commands (ls, cat, df) for general shell work — the result is a tool_result.',
+    produces: ['tool_result', 'file'],
     consumes: ['user_input'],
     parameters: {
       /** 要执行的 Shell 命令字符串 */

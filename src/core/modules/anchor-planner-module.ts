@@ -45,6 +45,12 @@ interface PlanningContext {
   tools: ToolDescription[];
   /** LLM 适配器（用于中间锚点判断 + 工具选择） */
   llm: PlanningLLM;
+  /**
+   * 段数计数器（Part II Task 22）
+   * 每次构建一个新 transition（单锚点 fallback / direct / recurse 切分）时累加。
+   * 超过 maxSegments 时强制 fallback 到内禀能力单锚点。
+   */
+  segmentCount: number;
 }
 
 /** 锚点条目：每个锚点及其对应的可用工具列表 + 转换的输入/输出实体需求 */
@@ -70,7 +76,7 @@ export interface PlanningStepData {
   /** LLM 建议的中间锚点（null 表示 LLM 判断不需要中间锚点） */
   middleSuggestion: { type: string; summary: string; tools: string[] } | null;
   /** 最终决策 */
-  decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle';
+  decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle' | 'max_segments';
 }
 
 /** 规划步骤回调类型 */
@@ -91,6 +97,18 @@ export class AnchorPlannerModule implements IModule {
 
   /** 最大递归深度，默认 3（允许到 5a/5b） */
   private readonly maxDepth = 3;
+
+  /**
+   * EFSM 段数预算（Part II Task 22 修复 — planner 拆段质量）
+   *
+   * 实测：LLM `suggestIntermediateEntities` 在 7 段以上时，
+   * 文件下载任务被拆出 file↔tool_result 反复横跳的"伪路径"，
+   * 模型在 6 段以后开始迷失原始任务目标。
+   *
+   * 设为 5：覆盖正常多步任务（搜索+下载+生成、规划+执行+验证等），
+   * 超过则强制 fallback 到内禀能力单锚点。
+   */
+  private readonly maxSegments = 5;
 
   /** 中间锚点重要性阈值，默认 0.4 */
   private readonly importanceThreshold = 0.4;
@@ -130,6 +148,8 @@ export class AnchorPlannerModule implements IModule {
    */
   async plan(start: DataEntity, goal: DataEntity, failureReason?: string): Promise<EFSMDefinition> {
     const pc = this.buildPlanningContext(failureReason);
+    // Part II Task 22：段数计数器，规划时从 0 开始累加
+    pc.segmentCount = 0;
     const anchorEntries = await this.planRecursive(start, goal, 0, pc);
     return this.assembleEFSM(anchorEntries, goal, pc.tools);
   }
@@ -223,6 +243,7 @@ export class AnchorPlannerModule implements IModule {
       // 优先通过 LLM 选择工具（理念 7），失败时回退到内禀能力
       const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
       if (llmTools.length > 0) {
+        pc.segmentCount++;
         return [this.buildAnchorWithTools(start, goal, llmTools)];
       }
       const intrinsicToolNames = pc.tools
@@ -233,7 +254,38 @@ export class AnchorPlannerModule implements IModule {
           `Anchor planning exceeded maximum recursion depth (${this.maxDepth}) and no intrinsic fallback available`,
         );
       }
+      pc.segmentCount++;
       return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
+    }
+
+    // Part II Task 22 治标 D：段数预算
+    // 超过 maxSegments 时强制 fallback 到内禀能力单锚点，
+    // 防止 LLM `suggestIntermediateEntities` 拼凑出无意义的中间实体
+    // （实测：文件下载任务在 7 段时出现 file↔tool_result 反复横跳的伪路径，
+    //  LLM 在累积上下文过载后迷失原始任务目标）。
+    if (pc.segmentCount >= this.maxSegments) {
+      this.emitPlanningStep({
+        depth, start: entityInfo(start), goal: entityInfo(goal),
+        route: { direct: false, matchedTools: [] },
+        middleSuggestion: null, decision: 'max_segments',
+      });
+      // 强制走内禀能力单锚点，跳过中间实体建议
+      const intrinsicToolNames = pc.tools
+        .filter((t) => t.kind === 'intrinsic')
+        .map((t) => t.name);
+      if (intrinsicToolNames.length > 0) {
+        pc.segmentCount++;
+        return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
+      }
+      const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
+      if (llmTools.length > 0) {
+        pc.segmentCount++;
+        return [this.buildAnchorWithTools(start, goal, llmTools)];
+      }
+      // 既无内禀能力也无 LLM 工具 → 抛错
+      throw new Error(
+        `Anchor planning exceeded max segments (${this.maxSegments}) and no fallback available`,
+      );
     }
 
     // 1. RoutePlanner 分析路径可达性（理念 11：提供工具匹配信息，不决定是否需要中间锚点）
@@ -301,12 +353,14 @@ export class AnchorPlannerModule implements IModule {
       process.stderr.write(`[debug] D${depth} ${start.type}→${goal.type} selectTools=${JSON.stringify(llmSelectedTools)} route.direct=${route.direct} matchedTools=${JSON.stringify(route.matchedTools.map((t) => t.name))}\n`);
     }
     if (llmSelectedTools.length > 0) {
+      pc.segmentCount++;
       return [this.buildAnchorWithTools(start, goal, llmSelectedTools)];
     }
 
     // 5. LLM 选择失败 → 使用 RoutePlanner 匹配的工具（如有）
     if (route.direct && route.matchedTools.length > 0) {
       const matchedNames = route.matchedTools.map((t) => t.name);
+      pc.segmentCount++;
       return [this.buildAnchorWithTools(start, goal, matchedNames)];
     }
 
@@ -318,6 +372,7 @@ export class AnchorPlannerModule implements IModule {
       if (registrar) {
         const createdToolName = await registrar.createToolFromLLM(start, goal);
         if (createdToolName) {
+          pc.segmentCount++;
           return [this.buildAnchorWithTools(start, goal, [createdToolName])];
         }
       }
@@ -326,6 +381,7 @@ export class AnchorPlannerModule implements IModule {
       );
     }
     const intrinsicToolNames = intrinsicTools.map((t) => t.name);
+    pc.segmentCount++;
     return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
   }
 
@@ -342,7 +398,7 @@ export class AnchorPlannerModule implements IModule {
       llm,
       this.importanceThreshold,
     );
-    return { routePlanner, anchorRoutePlanner, importanceScorer, tools, llm };
+    return { routePlanner, anchorRoutePlanner, importanceScorer, tools, llm, segmentCount: 0 };
   }
 
   /**
@@ -446,6 +502,11 @@ IMPORTANT constraints:
 
 For each intermediate entity, also suggest which tools should be used to produce it.
 If the task is simple dialogue that needs no tools, return an empty array [].
+
+TASK COMPLEXITY ASSESSMENT (Part II Task 22 — planner 任务感知):
+- If the task can be accomplished in 1 step with available tools (e.g. "search X" → just web_search; "download file" → just execute_shell_command with curl), return [] — the planner will route directly to that tool.
+- Avoid suggesting intermediate entities just to add segments. Each segment adds 1 LLM call + 1 set of tool executions. Unnecessary segments cause context accumulation and degrade quality.
+- Suggest intermediates ONLY when the task genuinely needs transformation between heterogeneous types (e.g. search→summarize, fetch→analyze, download→process→output).
 ${failureContext ? 'IMPORTANT: Since a previous attempt FAILED, this task clearly requires tool calls — do NOT return an empty array. You must suggest intermediate entities that use tools to achieve the goal.' : ''}
 
 Return ONLY a JSON array of objects with "type", "description", and optional "tools" fields, for example:

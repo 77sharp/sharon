@@ -370,7 +370,7 @@ export interface EFSMGraphEventData {
     /** LLM 建议的中间锚点（null 表示 LLM 判断不需要中间锚点） */
     middleSuggestion: { type: string; summary: string; tools: string[] } | null;
     /** 最终决策 */
-    decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle';
+    decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle' | 'max_segments';
   };
 }
 
