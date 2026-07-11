@@ -4,8 +4,6 @@
 
 Sharon 是一个面向**本地小模型**（如通过 llama.cpp 部署的 9B/12B 级别模型）的终端 AI Agent 框架。它针对小模型在长工具链任务上**推理不稳定、易偏离、难验证**的痛点，提出一套以"情景状态锚点 + 数据实体"为核心的可信执行架构，将自然语言对话与工具调用任务统一到同一套执行框架中，并通过模块化设计让所有能力（LLM、上下文构造、工具注册、记忆、压缩等）可插拔、可替换、可声明式编排。
 
-![Dashboard](https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=Modern%20dark-themed%20dashboard%20showing%20an%20animated%20graph%20with%20nodes%20labeled%201a%2C%202a%2C%203a%2C%201b%20connected%20by%20arrows%2C%20clean%20SVG%20style%2C%20terminal%20aesthetic%2C%20sophisticated%20data%20visualization&image_size=landscape_16_9)
-
 ---
 
 ## 目录
@@ -190,7 +188,6 @@ sharon/
 │   │   └── check-compact.ts
 │   ├── types.ts
 │   └── index.ts
-├── images/                            # 文档插图
 ├── workspace/                         # 工作目录 (任务执行区, .gitignore)
 ├── .sharon/                           # 运行期数据 (记忆/会话, .gitignore)
 ├── package.json
@@ -333,8 +330,6 @@ Sharon 支持 Agent **自创工具**——但必须通过 `ToolRegistrarModule` 
 ---
 
 ## Web Dashboard
-
-![Dashboard](https://trae-api-cn.mchost.guru/api/ide/v1/text_to_image?prompt=Modern%20dark-themed%20dashboard%20visualizing%20a%20state%20machine%20with%20nodes%20labeled%20in%20Chinese%20connected%20by%20arrows%2C%20clean%20SVG%20graph%2C%20showing%20anchor%20planning%20tree%20with%20depth%20levels&image_size=landscape_16_9)
 
 `src/core/dashboard-server.ts` 提供一个**纯前端 EFSM 实时可视化**：
 
