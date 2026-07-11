@@ -46,7 +46,8 @@ describe('AnchorPlanner', () => {
     expect(anchors).toHaveLength(1);
     expect(anchors[0].inputEntities).toHaveLength(1);
     expect(anchors[0].inputEntities[0].type).toBe('user_input');
-    expect(anchors[0].outputEntity.type).toBe('final_output');
+    // 理念 14：Anchor 无 outputEntity，通过 name 验证目标
+    expect(anchors[0].name).toContain('final_output');
     expect(llm.suggestIntermediateEntities).not.toHaveBeenCalled();
   });
 
@@ -101,13 +102,13 @@ describe('AnchorPlanner', () => {
     expect(anchors).toHaveLength(3);
 
     expect(anchors[0].inputEntities[0].description).toBe('docx_file');
-    expect(anchors[0].outputEntity.description).toBe('xml_doc');
+    expect(anchors[0].name).toContain('xml_doc');
 
     expect(anchors[1].inputEntities[0].description).toBe('xml_doc');
-    expect(anchors[1].outputEntity.description).toBe('structured_data');
+    expect(anchors[1].name).toContain('structured_data');
 
     expect(anchors[2].inputEntities[0].description).toBe('structured_data');
-    expect(anchors[2].outputEntity.description).toBe('outline_file');
+    expect(anchors[2].name).toContain('outline_file');
   });
 
   it('throws an error when no plan can be found and no intrinsic fallback exists', async () => {
@@ -162,6 +163,7 @@ describe('AnchorPlanner', () => {
     const anchors = await planner.plan(start, goal);
 
     expect(anchors).toHaveLength(2);
-    expect(anchors[0].outputEntity.type).toBe('tool_result');
+    // 理念 14：Anchor 无 outputEntity，通过 name 验证中间实体类型
+    expect(anchors[0].name).toContain('tool_result');
   });
 });

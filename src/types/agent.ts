@@ -307,18 +307,22 @@ export interface EFSMGraphEventData {
   kind: 'planned' | 'anchor_status' | 'entity_update' | 'verification' | 'planning_step';
   /** EFSM 定义（kind=planned 时发送完整定义） */
   efsm?: {
+    /** 理念 14：Anchor 纯声明式，只有 inputEntities；outputEntity 属于 Transition */
     anchors: Array<{
       id: string;
       name: string;
       inputTypes: string[];
       inputDescriptions: string[];
-      outputType: string;
-      outputDescription: string;
     }>;
+    /** Transition 承载任务操作，拥有 inputEntity 和 outputEntity */
     transitions: Array<{
       from: string;
       to: string;
       name: string;
+      inputType: string;
+      inputDescription: string;
+      outputType: string;
+      outputDescription: string;
       availableTools: string[];
       maxRounds: number;
       verifiers: string[];

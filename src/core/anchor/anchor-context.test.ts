@@ -19,7 +19,6 @@ function createAnchor(partial: Partial<Anchor> & { id: string }): Anchor {
   return {
     name: partial.id,
     inputEntities: [],
-    outputEntity: { type: 'final_output', mustExist: false, description: '' },
     ...partial
   };
 }

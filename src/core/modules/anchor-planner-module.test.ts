@@ -149,9 +149,20 @@ describe('AnchorPlannerModule', () => {
       id: 'a-failed',
       name: 'failed',
       inputEntities: [{ type: 'user_input', mustExist: true, description: 'user input' }],
-      outputEntity: { type: 'final_output', mustExist: false, description: 'final output' },
     };
-    const altSub = await mod.replan(failedAnchor as never, [failedAnchor.id]);
+    const failedTransition = {
+      from: 'prev',
+      to: 'a-failed',
+      name: 'prev->a-failed',
+      action: async (ctx: unknown) => ctx,
+      inputEntity: { type: 'user_input', mustExist: true, description: 'user input' },
+      outputEntity: { type: 'final_output', mustExist: false, description: 'final output' },
+      promptTemplate: '',
+      availableTools: [],
+      maxRounds: 5,
+      verifiers: [],
+    };
+    const altSub = await mod.replan(failedAnchor as never, [failedAnchor.id], undefined, failedTransition as never);
     expect(altSub.anchors.length).toBeGreaterThanOrEqual(1);
     expect(altSub.start).toBe(altSub.anchors[0].id);
     expect(altSub.goal).toBeDefined();

@@ -75,8 +75,9 @@ describe('AnchorRoutePlanner', () => {
     expect(result!.anchor.name).toBe('user_input -> draft_output');
     expect(result!.anchor.inputEntities).toHaveLength(1);
     expect(result!.anchor.inputEntities[0].type).toBe('user_input');
-    expect(result!.anchor.outputEntity.type).toBe('draft_output');
-    expect(result!.anchor.outputEntity.mustExist).toBe(false);
+    // 理念 14：Anchor 无 outputEntity，输出实体由 Transition 承载
+    // middleEntity 已验证类型为 draft_output
+    expect(result!.middleEntity.type).toBe('draft_output');
   });
 
   it('returns null when all candidate scores are below threshold', async () => {

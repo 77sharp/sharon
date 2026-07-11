@@ -27,7 +27,6 @@ function makeAnchor(availableTools: string[] = []): Anchor {
     id: 'a1',
     name: 'test anchor',
     inputEntities: [],
-    outputEntity: { type: 'final_output', mustExist: false, description: 'produce final output' },
   };
 }
 
@@ -37,6 +36,8 @@ function makeTransition(availableTools: string[] = []): Transition {
     to: 'a1',
     name: '->a1',
     action: async (ctx) => ctx,
+    inputEntity: { type: 'user_input', mustExist: true, description: 'user input' },
+    outputEntity: { type: 'final_output', mustExist: false, description: 'produce final output' },
     promptTemplate: 'Transform user_input into final_output.',
     availableTools,
     maxRounds: 5,

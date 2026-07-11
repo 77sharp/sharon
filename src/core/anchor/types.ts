@@ -102,10 +102,8 @@ export interface Anchor {
   id: string;
   /** 人类可读的名称 */
   name: string;
-  /** 进入该锚点时必须存在的数据实体 */
+  /** 进入该锚点时必须存在的数据实体（情景状态要求） */
   inputEntities: EntityRequirement[];
-  /** 该锚点要产出的数据实体 */
-  outputEntity: EntityRequirement;
   /** 进入该锚点的守护条件 */
   guard?: GuardCondition;
 }
@@ -132,6 +130,12 @@ export interface AnchorContext {
   roundCount: number;
   /** 中断信号 */
   abortSignal?: AbortSignal;
+  /**
+   * 触发该锚点执行的转换（理念 14：Transition 承载任务操作字段）
+   * 验证器和 prompt 构建器通过此字段访问 inputEntity/outputEntity。
+   * 起始锚点（状态检查点）无 transition。
+   */
+  transition?: Transition;
 
   /** 添加中间实体 */
   addIntermediate(entity: DataEntity): void;
@@ -158,7 +162,7 @@ export interface AnchorContext {
   addEntity(entity: DataEntity): void;
 }
 
-/** 状态转换（理念 14：Transition 为执行体容器，承载所有任务操作） */
+/** 状态转换（理念 14：Transition 为执行体容器，承载所有任务操作；路径拥有输入和输出实体） */
 export interface Transition {
   /** 源锚点 */
   from: string;
@@ -170,6 +174,10 @@ export interface Transition {
   guard?: GuardCondition;
   /** 转换动作：执行后返回新的 AnchorContext（操作完成后实体状态可能变化） */
   action: (ctx: AnchorContext) => Promise<AnchorContext>;
+  /** 该转换的输入实体需求（路径的输入：源锚点状态的实体） */
+  inputEntity: EntityRequirement;
+  /** 该转换的输出实体需求（路径的输出：目标锚点状态的实体） */
+  outputEntity: EntityRequirement;
   /** 该转换的 prompt 模板 */
   promptTemplate: string;
   /** 该转换可使用的工具 */

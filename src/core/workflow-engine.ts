@@ -41,7 +41,7 @@ import {
   type ToolRegistryLike,
 } from './anchor/anchor-planner.js';
 import { AnchorContextImpl } from './anchor/anchor-context.js';
-import type { Anchor, AnchorContext, DataEntity, EntityRepository, Snapshot, Transition } from './anchor/types.js';
+import type { Anchor, AnchorContext, DataEntity, EntityRepository, EntityRequirement, Snapshot, Transition } from './anchor/types.js';
 import { LlmModule } from './modules/llm-module.js';
 import { EntityModule } from './modules/entity-module.js';
 import { ContextBuilderModule } from './modules/context-builder-module.js';
@@ -94,7 +94,7 @@ export class WorkflowEngine {
       systemPrompt: config?.systemPrompt || 'You are Sharon, a helpful AI assistant.',
       maxTokens: config?.maxTokens || 4096,
       temperature: config?.temperature || 0.7,
-      maxToolRounds: config?.maxToolRounds || 5,
+      maxToolRounds: config?.maxToolRounds || 10,
       memoryDir: config?.memoryDir,
       memoryEnabled: config?.memoryEnabled !== false,
       toolTimeout: config?.toolTimeout || 30000,
@@ -676,18 +676,21 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     this.emitEFSMGraph({
       kind: 'planned',
       efsm: {
+        // 理念 14：Anchor 纯声明式，只有 inputEntities；outputEntity 属于 Transition（路径）
         anchors: efsm.anchors.map((a) => ({
           id: a.id,
           name: a.name,
           inputTypes: a.inputEntities.map((e) => e.type),
           inputDescriptions: a.inputEntities.map((e) => e.description),
-          outputType: a.outputEntity.type,
-          outputDescription: a.outputEntity.description,
         })),
         transitions: efsm.transitions.map((t) => ({
           from: t.from,
           to: t.to,
           name: t.name,
+          inputType: t.inputEntity.type,
+          inputDescription: t.inputEntity.description,
+          outputType: t.outputEntity.type,
+          outputDescription: t.outputEntity.description,
           availableTools: t.availableTools,
           maxRounds: t.maxRounds,
           verifiers: t.verifiers,
@@ -785,11 +788,17 @@ If the task is simple dialogue needing no special output type, respond with: {"t
 
       // 理念 15：状态验证（单锚点 fallback 路径）
       // 为单锚点 EFSM 生成验证器并执行，验证失败时触发回退 + replan
+      // 理念 14：generateVerifiers 接收 EntityRequirement（从 finalOutputEntity 构造）
       const verifierModule = this.getModule<VerifierModule>('verifier');
       const plannerModule = this.getModule<AnchorPlannerModule>('anchor-planner');
       let verificationPassed = true;
       if (verifierModule && plannerModule && output) {
-        const verifiers = plannerModule.generateVerifiers(startAnchor);
+        const finalOutputReq: EntityRequirement = {
+          type: finalOutputEntity.type,
+          mustExist: false,
+          description: finalOutputEntity.summary || `${finalOutputEntity.type} entity`,
+        };
+        const verifiers = plannerModule.generateVerifiers(finalOutputReq);
         // 增强：单锚点 EFSM 的 outputEntity 通常是 draft_output（描述泛化），
         // 但用户可能请求了文件下载/图片下载。检查用户消息补充文件验证器。
         const userMsgLower = userMessage.toLowerCase();
@@ -820,8 +829,21 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             repository.restore(preExecEntities);
 
             // 理念 6：replan with failure reason（使 LLM 能感知失败原因并尝试不同方法）
+            // 理念 14：单锚点路径无 transition，构造虚拟 transition 携带 outputEntity
             try {
-              const altSub = await plannerModule.replan(startAnchor, [startAnchor.id], failureReason);
+              const failedTransition: Transition = {
+                from: '',
+                to: startAnchor.id,
+                name: `->${startAnchor.id}`,
+                action: async (ctx) => ctx,
+                inputEntity: startAnchor.inputEntities[0] ?? { type: 'user_input', mustExist: true, description: 'input' },
+                outputEntity: finalOutputReq,
+                promptTemplate: '',
+                availableTools: [],
+                maxRounds: 5,
+                verifiers: [],
+              };
+              const altSub = await plannerModule.replan(startAnchor, [startAnchor.id], failureReason, failedTransition);
               if (altSub && altSub.anchors.length > 0) {
                 // 注入真实 inner loop action（关键修复：占位 action 不会执行 LLM 调用）
                 for (const t of altSub.transitions) {
@@ -837,7 +859,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                   efsm: altSub,
                   repository,
                   snapshots,
-                  createContext: async (anchor: Anchor, _transition?: Transition): Promise<AnchorContext> => {
+                  createContext: async (anchor: Anchor, transition?: Transition): Promise<AnchorContext> => {
                     const actx = new AnchorContextImpl(
                       anchor,
                       repository,
@@ -847,10 +869,11 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                         userEntity: userInputEntity,
                         systemStanceEntity: systemStance,
                       },
+                      transition,
                     );
                     // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
                     // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
-                    if (this.lastFinalOutput && _transition?.from === altSub.start) {
+                    if (this.lastFinalOutput && transition?.from === altSub.start) {
                       actx.inputs.push(this.lastFinalOutput);
                     }
                     return actx;
@@ -873,7 +896,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       this.emitEntityUpdate(e);
                     }
                   },
-                  onFailureReplan: async (failed, reason) => {
+                  onFailureReplan: async (failed, reason, failedTransition) => {
                     const previous = snapshots[snapshots.length - 1];
                     if (previous) {
                       if (snapshotModule) {
@@ -883,7 +906,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       if (idx >= 0) snapshots.length = idx + 1;
                     }
                     try {
-                      return await plannerModule.replan(failed, [failed.id], reason);
+                      return await plannerModule.replan(failed, [failed.id], reason, failedTransition);
                     } catch {
                       return null;
                     }
@@ -963,7 +986,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         '没有传统的预设模板 / TaskManager',
       ]);
       showConcept(14, 'start', [
-        '锚点本身只描述状态（inputEntities/outputEntity/availableTools）',
+        '锚点本身只描述状态（inputEntities），操作由 transition 承载（inputEntity/outputEntity 在 transition 上）',
         '所有任务操作都在 transition.action 中执行',
         'createTransitionActionFactory 注入真实 inner loop action',
       ]);
@@ -972,7 +995,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         efsm,
         repository,
         snapshots,
-        createContext: async (anchor: Anchor, _transition?: Transition): Promise<AnchorContext> => {
+        createContext: async (anchor: Anchor, transition?: Transition): Promise<AnchorContext> => {
           // 理念 10：每个锚点维护各自的用户实体与系统立场实体；
           // 这里显式传入 runAnchorChain 解析出的全局实体，由锚点上下文按需持有
           const actx = new AnchorContextImpl(
@@ -984,11 +1007,12 @@ If the task is simple dialogue needing no special output type, respond with: {"t
               userEntity: userInputEntity,
               systemStanceEntity: systemStance,
             },
+            transition,
           );
           // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
           // 系统对于一次任务的结果情景状态锚点，是下一个任务的开始的情景状态锚点
           // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
-          if (this.lastFinalOutput && _transition?.from === efsm.start) {
+          if (this.lastFinalOutput && transition?.from === efsm.start) {
             actx.inputs.push(this.lastFinalOutput);
           }
           return actx;
@@ -1012,7 +1036,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             this.emitEntityUpdate(e);
           }
         },
-        onFailureReplan: async (failed, failureReason) => {
+        onFailureReplan: async (failed, failureReason, failedTransition) => {
           // 失败路径：driveEFSM 内部已完成 repository.restore(prev.entities)；
           // runAnchorChain 同步内存栈（截断到 prev）和 SnapshotModule，然后调用 plannerModule.replan
           const previous = snapshots[snapshots.length - 1];
@@ -1025,8 +1049,9 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           }
           // 理念 6：失败回退后生成备用子路径，splice 进 EFSM 继续
           // 将 failureReason 传递给 replan，使 LLM 规划时能感知失败原因并尝试不同方法
+          // 理念 14：传递 failedTransition 使 replanner 能获取 outputEntity 需求
           try {
-            const altSub = await plannerModule.replan(failed, [failed.id], failureReason);
+            const altSub = await plannerModule.replan(failed, [failed.id], failureReason, failedTransition);
             if (altSub) {
               // 关键修复：备用子 EFSM 的 transitions 仍使用占位 action，
               // 必须重新注入真实的 inner loop action，否则 driveEFSM splice 后

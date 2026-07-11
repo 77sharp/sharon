@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { Anchor, AnchorContext, DataEntity, DataEntityProvenance, DataEntityType, EntityRepository } from './types.js';
+import type { Anchor, AnchorContext, DataEntity, DataEntityProvenance, DataEntityType, EntityRepository, Transition } from './types.js';
 
 /** 创建数据实体 */
 export function createDataEntity(options: {
@@ -52,6 +52,8 @@ export class AnchorContextImpl implements AnchorContext {
   systemStanceEntity: DataEntity;
   roundCount: number = 0;
   abortSignal?: AbortSignal;
+  /** 触发该锚点执行的转换（理念 14） */
+  transition?: Transition;
 
   private repository: EntityRepository;
 
@@ -61,11 +63,13 @@ export class AnchorContextImpl implements AnchorContext {
     sessionId: string,
     abortSignal?: AbortSignal,
     options?: AnchorContextImplOptions,
+    transition?: Transition,
   ) {
     this.anchor = anchor;
     this.repository = repository;
     this.sessionId = sessionId;
     this.abortSignal = abortSignal;
+    this.transition = transition;
 
     // 理念 10：每个锚点维护各自的用户实体与系统立场实体
     // 先解析（可能向仓库补充默认实体），再快照 entities，保证 entities 一致

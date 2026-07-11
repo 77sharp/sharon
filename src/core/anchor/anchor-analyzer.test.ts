@@ -20,7 +20,6 @@ function makeAnchor(partial: Partial<Anchor> & { id: string }): Anchor {
   return {
     name: partial.id,
     inputEntities: [makeRequirement({ type: 'user_input', description: 'user input text' })],
-    outputEntity: makeRequirement({ type: 'final_output', description: 'final reply' }),
     ...partial,
   };
 }
@@ -44,16 +43,16 @@ describe('AnchorAnalyzer', () => {
 
   describe('analyzeAnchor', () => {
     it('returns correct input/output entities for a given Anchor', () => {
+      const outputReq = makeRequirement({ type: 'document', subtype: 'outline', description: 'outline doc' });
       const anchor = makeAnchor({
         id: 'a1',
         inputEntities: [
           makeRequirement({ type: 'user_input', description: 'user query' }),
           makeRequirement({ type: 'file', description: 'source file' }),
         ],
-        outputEntity: makeRequirement({ type: 'document', subtype: 'outline', description: 'outline doc' }),
       });
 
-      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor);
+      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor, outputReq);
 
       // 输入实体：数量与类型正确
       expect(inputEntities).toHaveLength(2);
@@ -66,15 +65,15 @@ describe('AnchorAnalyzer', () => {
     });
 
     it('sets summary to description and empty content for stubs', () => {
+      const outputReq = makeRequirement({ type: 'final_output', description: 'the final reply' });
       const anchor = makeAnchor({
         id: 'a2',
         inputEntities: [
           makeRequirement({ type: 'user_input', description: 'the user query text' }),
         ],
-        outputEntity: makeRequirement({ type: 'final_output', description: 'the final reply' }),
       });
 
-      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor);
+      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor, outputReq);
 
       // 输入实体：summary = description，content 为空
       expect(inputEntities[0].summary).toBe('the user query text');
@@ -86,8 +85,9 @@ describe('AnchorAnalyzer', () => {
     });
 
     it('sets provenance anchorId and verified=false on all entities', () => {
+      const outputReq = makeRequirement({ type: 'final_output', description: 'final reply' });
       const anchor = makeAnchor({ id: 'a3' });
-      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor);
+      const { inputEntities, outputEntities } = analyzer.analyzeAnchor(anchor, outputReq);
 
       for (const e of [...inputEntities, ...outputEntities]) {
         expect(e.provenance.anchorId).toBe('a3');

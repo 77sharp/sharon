@@ -2,7 +2,8 @@
  * 锚点有限状态机：情景状态锚点分析器（理念 9）
  *
  * 独立分析器，负责分析情景状态锚点中对应的数据实体对象：
- * - analyzeAnchor: 从 Anchor 的 inputEntities/outputEntity 构建数据实体
+ * - analyzeAnchor: 从 Anchor 的 inputEntities 构建输入数据实体（理念 14：Anchor 无 outputEntity，
+ *   outputReq 由调用方从 Transition 传入）
  * - analyzeStartAnchor: 从仓库获取起始锚点 0a 的已有实体
  * - predictGoalAnchor: 基于关键词预测目标锚点 0b 的实体需求，
  *   关键词匹配失败时用 LLM 补充预测（理念 7：LLM 作为通用工具模块）
@@ -11,7 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { Anchor, DataEntity, DataEntityType, EntityRepository } from './types.js';
+import type { Anchor, DataEntity, DataEntityType, EntityRepository, EntityRequirement } from './types.js';
 
 /** 目标关键词映射表 */
 const GOAL_KEYWORD_MAP: Array<{
@@ -56,12 +57,17 @@ export class AnchorAnalyzer {
   }
   /**
    * 分析锚点对应的数据实体
-   * 从 anchor.inputEntities 和 anchor.outputEntity 构建 DataEntity 列表
+   * 从 anchor.inputEntities 构建输入 DataEntity 列表（理念 14：Anchor 无 outputEntity）。
+   * outputReq 由调用方从 Transition 传入，用于构建输出 DataEntity。
    *
    * @param anchor - 待分析的锚点定义
+   * @param outputReq - 可选的输出实体需求（来自 Transition.outputEntity）
    * @returns 输入实体列表与输出实体列表
    */
-  analyzeAnchor(anchor: Anchor): { inputEntities: DataEntity[]; outputEntities: DataEntity[] } {
+  analyzeAnchor(
+    anchor: Anchor,
+    outputReq?: EntityRequirement,
+  ): { inputEntities: DataEntity[]; outputEntities: DataEntity[] } {
     const now = Date.now();
 
     const inputEntities: DataEntity[] = anchor.inputEntities.map((req, idx) => ({
@@ -75,18 +81,20 @@ export class AnchorAnalyzer {
       summary: req.description,
     }));
 
-    const outputEntities: DataEntity[] = [
-      {
-        id: `anchor_output_${anchor.id}_${randomUUID().slice(0, 8)}`,
-        type: anchor.outputEntity.type,
-        content: '',
-        provenance: { anchorId: anchor.id, llm: false },
-        verified: false,
-        dependencies: [],
-        createdAt: now,
-        summary: anchor.outputEntity.description,
-      },
-    ];
+    // 理念 14：outputEntity 已从 Anchor 迁移到 Transition
+    // 如果调用方提供了 outputReq（来自 Transition），则构建输出实体
+    const outputEntities: DataEntity[] = outputReq
+      ? [{
+          id: `anchor_output_${anchor.id}_${randomUUID().slice(0, 8)}`,
+          type: outputReq.type,
+          content: '',
+          provenance: { anchorId: anchor.id, llm: false },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: outputReq.description,
+        }]
+      : [];
 
     return { inputEntities, outputEntities };
   }

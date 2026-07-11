@@ -212,21 +212,22 @@ export class VerifierModule implements IModule {
       },
     });
 
-    // 3. output_type_match：验证 output 类型与锚点期望的 outputEntity.type 匹配
+    // 3. output_type_match：验证 output 类型与 transition.outputEntity.type 匹配
+    //    理念 14：outputEntity 已从 Anchor 迁移到 Transition
     //    注意：inner loop (anchorInnerLoop) 总是产出 draft_output 作为最终输出类型，
-    //    即使锚点期望的是 tool_result 或其他类型。因此 draft_output 始终视为有效。
+    //    即使 transition 期望的是 tool_result 或其他类型。因此 draft_output 始终视为有效。
     //    只有当 output 类型既不是期望类型也不是 draft_output 时才判定不匹配。
     this.register({
       name: 'output_type_match',
-      description: '验证 output 实体类型与锚点 outputEntity.type 匹配（draft_output 始终有效）',
+      description: '验证 output 实体类型与 transition.outputEntity.type 匹配（draft_output 始终有效）',
       verify: (ctx: AnchorContext): VerifierResult => {
         const output = ctx.getOutput();
         if (!output) {
           return { valid: false, reason: '无 output 实体' };
         }
-        const expectedType = ctx.anchor.outputEntity.type;
-        // draft_output 是 inner loop 的通用输出类型，始终视为有效
-        if (output.type === 'draft_output' || output.type === expectedType) {
+        const expectedType = ctx.transition?.outputEntity.type;
+        // 无 transition（起始锚点）或 draft_output（inner loop 通用输出）始终视为有效
+        if (!expectedType || output.type === 'draft_output' || output.type === expectedType) {
           return { valid: true };
         }
         return {
@@ -357,11 +358,12 @@ export class VerifierModule implements IModule {
             reason: `工作目录中无有效图片（${invalidFiles.length} 个无效文件已隔离到 .sharon/quarantine，如 ${relPath}）`,
           };
         }
-        // 无图片文件：检查锚点是否涉及下载操作
-        // 如果锚点描述包含 "download"/"下载"，说明任务目标是下载文件，
+        // 无图片文件：检查 transition 是否涉及下载操作
+        // 理念 14：outputEntity 已从 Anchor 迁移到 Transition
+        // 如果 transition.outputEntity 描述包含 "download"/"下载"，说明任务目标是下载文件，
         // 但工作目录中没有任何图片 → 判定失败（触发 replan）
-        const anchorDesc = (ctx.anchor.outputEntity.description || '').toLowerCase();
-        const involvesDownload = /download|下载/.test(anchorDesc);
+        const transitionDesc = (ctx.transition?.outputEntity.description || '').toLowerCase();
+        const involvesDownload = /download|下载/.test(transitionDesc);
         if (involvesDownload) {
           return {
             valid: false,
@@ -390,7 +392,7 @@ export class VerifierModule implements IModule {
           return { valid: true }; // LLM 不可用时跳过
         }
 
-        const goalDesc = ctx.anchor.outputEntity.description || ctx.anchor.outputEntity.type;
+        const goalDesc = ctx.transition?.outputEntity.description || ctx.transition?.outputEntity.type || 'task output';
         const outputContent = typeof output.content === 'string'
           ? output.content
           : JSON.stringify(output.content);

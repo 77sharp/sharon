@@ -110,7 +110,11 @@ export class EntityParser {
       summary: `User input: ${input.slice(0, 100)}`,
     };
 
-    const systemStance: DataEntity = {
+    repository.add(userInput);
+
+    // 复用仓库中已有的 system_stance，避免多轮对话时累积（理念 10：实体复用）
+    const existingStance = repository.findByType('system_stance').pop();
+    const systemStance: DataEntity = existingStance ?? {
       id: `system_stance_${randomUUID().slice(0, 8)}`,
       type: 'system_stance',
       content: this.defaultStance,
@@ -121,8 +125,9 @@ export class EntityParser {
       summary: `System stance for session ${sessionId}`,
     };
 
-    repository.add(userInput);
-    repository.add(systemStance);
+    if (!existingStance) {
+      repository.add(systemStance);
+    }
 
     // 提取真实数据实体
     for (const entity of this.extractFilePaths(input)) {

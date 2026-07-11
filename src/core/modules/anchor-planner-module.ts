@@ -47,10 +47,14 @@ interface PlanningContext {
   llm: PlanningLLM;
 }
 
-/** 锚点条目：每个锚点及其对应的可用工具列表（P0 修复：让 availableTools 不再为空） */
+/** 锚点条目：每个锚点及其对应的可用工具列表 + 转换的输入/输出实体需求 */
 export interface AnchorEntry {
   anchor: Anchor;
   tools: string[];
+  /** 该锚点对应的转换路径的输入实体需求（源状态实体） */
+  inputReq: EntityRequirement;
+  /** 该锚点对应的转换路径的输出实体需求（目标状态实体） */
+  outputReq: EntityRequirement;
 }
 
 /** 规划步骤事件数据（用于 Dashboard 可视化递归二分过程） */
@@ -85,8 +89,8 @@ export class AnchorPlannerModule implements IModule {
 
   private ctx: ModuleContext | null = null;
 
-  /** 最大递归深度，默认 5 */
-  private readonly maxDepth = 5;
+  /** 最大递归深度，默认 3（允许到 5a/5b） */
+  private readonly maxDepth = 3;
 
   /** 中间锚点重要性阈值，默认 0.4 */
   private readonly importanceThreshold = 0.4;
@@ -135,20 +139,24 @@ export class AnchorPlannerModule implements IModule {
    * 从失败锚点的输入/输出需求重建 start/goal 实体，重新规划一条子 EFSM。
    * driveEFSM 将其 splice 进主 EFSM 替换失败锚点，沿备用路径继续。
    *
+   * 理念 14：Anchor 不再有 outputEntity，outputReq 由 failedTransition 携带。
+   *
    * @param failed 失败的锚点
    * @param _exclude 已失败的锚点 ID 列表（避免重复规划）
    * @param failureReason 失败原因（如状态验证失败的具体错误），注入到规划 LLM prompt 中，
    *                     使 LLM 能感知上次失败的原因并尝试不同的方法
+   * @param failedTransition 失败的转换（理念 14：从 transition 获取 outputEntity 需求）
    */
   async replan(
     failed: Anchor,
     _exclude: string[],
     failureReason?: string,
+    failedTransition?: Transition,
   ): Promise<EFSMDefinition> {
     const startReq = failed.inputEntities[0];
-    const goalReq = failed.outputEntity;
+    const goalReq = failedTransition?.outputEntity;
     if (!startReq || !goalReq) {
-      throw new Error('cannot replan: failed anchor lacks input/output requirements');
+      throw new Error('cannot replan: failed anchor lacks input/output requirements (no transition outputEntity)');
     }
     const startEntity: DataEntity = {
       id: `replan_start_${randomUUID().slice(0, 8)}`,
@@ -215,12 +223,7 @@ export class AnchorPlannerModule implements IModule {
       // 优先通过 LLM 选择工具（理念 7），失败时回退到内禀能力
       const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
       if (llmTools.length > 0) {
-        return [
-          {
-            anchor: this.buildAnchorWithTools(start, goal, llmTools),
-            tools: llmTools,
-          },
-        ];
+        return [this.buildAnchorWithTools(start, goal, llmTools)];
       }
       const intrinsicToolNames = pc.tools
         .filter((t) => t.kind === 'intrinsic')
@@ -230,12 +233,7 @@ export class AnchorPlannerModule implements IModule {
           `Anchor planning exceeded maximum recursion depth (${this.maxDepth}) and no intrinsic fallback available`,
         );
       }
-      return [
-        {
-          anchor: this.buildAnchorWithTools(start, goal, intrinsicToolNames),
-          tools: intrinsicToolNames,
-        },
-      ];
+      return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
     }
 
     // 1. RoutePlanner 分析路径可达性（理念 11：提供工具匹配信息，不决定是否需要中间锚点）
@@ -303,23 +301,13 @@ export class AnchorPlannerModule implements IModule {
       process.stderr.write(`[debug] D${depth} ${start.type}→${goal.type} selectTools=${JSON.stringify(llmSelectedTools)} route.direct=${route.direct} matchedTools=${JSON.stringify(route.matchedTools.map((t) => t.name))}\n`);
     }
     if (llmSelectedTools.length > 0) {
-      return [
-        {
-          anchor: this.buildAnchorWithTools(start, goal, llmSelectedTools),
-          tools: llmSelectedTools,
-        },
-      ];
+      return [this.buildAnchorWithTools(start, goal, llmSelectedTools)];
     }
 
     // 5. LLM 选择失败 → 使用 RoutePlanner 匹配的工具（如有）
     if (route.direct && route.matchedTools.length > 0) {
       const matchedNames = route.matchedTools.map((t) => t.name);
-      return [
-        {
-          anchor: this.buildAnchorWithTools(start, goal, matchedNames),
-          tools: matchedNames,
-        },
-      ];
+      return [this.buildAnchorWithTools(start, goal, matchedNames)];
     }
 
     // 6. LLM 和 RoutePlanner 均无法选择工具 → 回退到内禀能力
@@ -330,12 +318,7 @@ export class AnchorPlannerModule implements IModule {
       if (registrar) {
         const createdToolName = await registrar.createToolFromLLM(start, goal);
         if (createdToolName) {
-          return [
-            {
-              anchor: this.buildAnchorWithTools(start, goal, [createdToolName]),
-              tools: [createdToolName],
-            },
-          ];
+          return [this.buildAnchorWithTools(start, goal, [createdToolName])];
         }
       }
       throw new Error(
@@ -343,12 +326,7 @@ export class AnchorPlannerModule implements IModule {
       );
     }
     const intrinsicToolNames = intrinsicTools.map((t) => t.name);
-    return [
-      {
-        anchor: this.buildAnchorWithTools(start, goal, intrinsicToolNames),
-        tools: intrinsicToolNames,
-      },
-    ];
+    return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
   }
 
   /**
@@ -597,20 +575,24 @@ If no tool can do this directly, return []`;
   }
 
   /**
-   * 构建一个使用指定工具列表的锚点
-   * 参考 anchor-planner.ts 中的 buildAnchorWithTools 模式
-   * 理念 14：Anchor 仅声明式描述情景状态，任务操作由 Transition 承载
+   * 构建一个使用指定工具列表的锚点条目
+   * 理念 14：Anchor 仅声明式描述情景状态（inputEntities），不包含 outputEntity。
+   * 转换路径的输入/输出实体由 AnchorEntry.inputReq/outputReq 承载。
    */
   private buildAnchorWithTools(
     start: DataEntity,
     goal: DataEntity,
     _tools: string[],
-  ): Anchor {
+  ): AnchorEntry {
     return {
-      id: `anchor_${randomUUID().slice(0, 8)}`,
-      name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
-      inputEntities: [this.toRequirement(start)],
-      outputEntity: this.toRequirement(goal, false),
+      anchor: {
+        id: `anchor_${randomUUID().slice(0, 8)}`,
+        name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
+        inputEntities: [this.toRequirement(start)],
+      },
+      tools: _tools,
+      inputReq: this.toRequirement(start),
+      outputReq: this.toRequirement(goal, false),
     };
   }
 
@@ -630,49 +612,59 @@ If no tool can do this directly, return []`;
 
   /**
    * 组装 EFSMDefinition
-   * - 为每个 transition 生成具体的 promptTemplate（取代占位 "Transform X into Y"）
-   * - 主路径 transition 串联相邻锚点，guard 检查源锚点 output 已产出
-   * - goal 检查终端锚点 output 已产出
-   * - 理念 14：Anchor 纯声明式，Transition 承载所有任务操作
-   * - P0 修复：从 AnchorEntry.tools 提取 availableTools（之前始终为空）
+   *
+   * 理念 17：系统从端点依次执行已经被确认可行的紧紧相接的任务路线。
+   * 理念 14：Anchor 纯声明式描述情景状态，Transition 承载所有任务操作。
+   *
+   * 关键设计：始终在 entries 前插入起始端点锚点(1a)作为纯状态检查点。
+   * - 起始锚点(1a)不执行任何任务操作，仅作为状态检查点
+   * - 每个 transition 的 action 用目标锚点(context)执行，产出目标锚点的 output
+   * - 工具来自目标锚点(destination)，因为 action 使用目标锚点的 context
+   * - 这样第一个转换路径(1a→entry0)也会被执行，保证从端点依次执行所有路径
+   *
+   * 之前的 bug：多锚点情况下第一个 entry 被当作 start anchor（状态检查点），
+   * 导致第一个转换路径从未被执行。
    */
   private assembleEFSM(entries: AnchorEntry[], goalEntity: DataEntity): EFSMDefinition {
     // 理念 5（第12行）：自然语言任务同样是前后两个锚点的情景转换
-    // 即使没有中间数据产出，用户实体和系统实体的状态也发生了变化，需要流转
-    // 当规划器只产出一个锚点时（direct 路径，无中间锚点），
-    // 拆分为起始锚点(1a) + 结果锚点(1b)，保证所有任务都有状态流转
-    if (entries.length === 1) {
-      const single = entries[0];
-      const startReq = single.anchor.inputEntities[0];
-      // 起始锚点(1a)：描述起始状态（user_input + system_stance 等已有实体）
-      // 仅作状态检查点，不执行任务操作（理念14）
-      const startAnchor: Anchor = {
-        id: `anchor_${randomUUID().slice(0, 8)}`,
-        name: `1a: ${startReq ? startReq.type : 'start'}`,
-        inputEntities: single.anchor.inputEntities,
-        outputEntity: single.anchor.outputEntity,
-      };
-      // 结果锚点(1b)：描述结果状态
-      // transition 1a→1b 的 action 用 1b 的 context 执行 inner loop，产出 draft_output
-      const goalAnchor: Anchor = {
-        id: `anchor_${randomUUID().slice(0, 8)}`,
-        name: `1b: ${single.anchor.outputEntity.type}`,
-        inputEntities: [startAnchor.outputEntity],
-        outputEntity: single.anchor.outputEntity,
-      };
-      entries = [
-        { anchor: startAnchor, tools: single.tools },
-        { anchor: goalAnchor, tools: [] },
-      ];
-    }
+    // 理念 17：始终添加起始端点锚点(1a)，确保从端点开始依次执行所有已确认路径
+    const firstEntry = entries[0];
+    const startReq = firstEntry?.anchor.inputEntities[0];
+    // 起始锚点(1a)：纯状态检查点，不执行任务操作（理念14：Anchor 无 outputEntity）
+    const startAnchor: Anchor = {
+      id: `anchor_${randomUUID().slice(0, 8)}`,
+      name: `1a: ${startReq ? startReq.type : 'start'}`,
+      inputEntities: firstEntry?.anchor.inputEntities ?? [],
+    };
 
-    const anchors = entries.map((e) => e.anchor);
+    // 起始锚点(1a)作为状态检查点，无 transition 操作。
+    // 其 inputReq/outputReq 使用第一个 entry 的 inputReq（起始状态实体），
+    // 供 transition(1a→entry0) 的 inputEntity 使用。
+    const defaultReq: EntityRequirement = {
+      type: 'user_input',
+      mustExist: true,
+      description: 'start state',
+    };
+    const startOutputReq = startReq ?? firstEntry?.inputReq ?? defaultReq;
+
+    // 在 entries 前插入起始锚点(1a)，tools 为空（起始锚点不执行转换）
+    const allEntries: AnchorEntry[] = [
+      {
+        anchor: startAnchor,
+        tools: [],
+        inputReq: startOutputReq,
+        outputReq: startOutputReq,
+      },
+      ...entries,
+    ];
+
+    const anchors = allEntries.map((e) => e.anchor);
     const startAnchorId = anchors[0]?.id ?? '';
-    const toolsByAnchorId = new Map<string, string[]>(entries.map((e) => [e.anchor.id, e.tools]));
+    const toolsByAnchorId = new Map<string, string[]>(allEntries.map((e) => [e.anchor.id, e.tools]));
     const transitions: Transition[] = [];
-    for (let i = 0; i < entries.length - 1; i++) {
-      const fromEntry = entries[i];
-      const toEntry = entries[i + 1];
+    for (let i = 0; i < allEntries.length - 1; i++) {
+      const fromEntry = allEntries[i];
+      const toEntry = allEntries[i + 1];
       // 理念 14：起始锚点是状态检查点，无 output 可检查，guard 始终通过
       // 非起始锚点的 guard 检查源锚点的 output 是否存在（由上一转换的 action 产出）
       const isStartTransition = fromEntry.anchor.id === startAnchorId;
@@ -682,22 +674,25 @@ If no tool can do this directly, return []`;
             description: `Output of anchor "${fromEntry.anchor.name}" exists`,
             evaluate: (ctx) => !!ctx.getOutput(),
           };
-      // 为 transition 生成具体 promptTemplate 和附带任务操作字段
+      // 理念 17：工具来自目标锚点(destination)，因为 transition.action 使用目标锚点的 context 执行。
+      // 每个锚点代表其转换完成后的状态，其 tools 对应产生该状态的转换路径。
+      // 理念 14：transition 的 inputEntity = 源锚点的 outputReq（源状态实体），
+      //          transition 的 outputEntity = 目标锚点的 outputReq（目标状态实体）
       const transition = this.buildTransition(
         fromEntry.anchor,
         toEntry.anchor,
+        fromEntry.outputReq,
+        toEntry.outputReq,
         guard,
-        toolsByAnchorId.get(fromEntry.anchor.id) ?? [],
+        toolsByAnchorId.get(toEntry.anchor.id) ?? [],
       );
       transitions.push(transition);
     }
 
     // 理念 14：goal 检查终端锚点的 output。
-    // 新 driveEFSM 流程中，transition action 用目标锚点的 context 执行，
+    // transition action 用目标锚点的 context 执行，
     // output.provenance.anchorId = 目标锚点 id。
-    // 两锚点拆分时，transition 1a→1b 的 action 用 1b 的 context 执行，
-    // 产出 draft_output（provenance = 1b.id），goal 检查 1b 即可满足。
-    const goalAnchorId = entries[entries.length - 1]?.anchor.id ?? '';
+    const goalAnchorId = allEntries[allEntries.length - 1]?.anchor.id ?? '';
     const goal: GoalCondition = {
       description: `Anchor "${goalAnchorId}" produced output (${goalEntity.type})`,
       evaluate: (entities) =>
@@ -715,37 +710,42 @@ If no tool can do this directly, return []`;
   }
 
   /**
-   * 理念 14：为源锚点→目标锚点构建 Transition，
+   * 理念 14 + 理念 17：为源锚点→目标锚点构建 Transition，
    * 附带 promptTemplate、availableTools、maxRounds 等任务操作字段。
-   * tool 名称从源锚点的实体描述中推导（兼容原 enrichPromptTemplate 逻辑）。
    *
-   * P0 修复：availableTools 不再写死为空数组，由 planRecursive 经 AnchorEntry.tools 注入。
-   * 理念 15：根据目标锚点 outputEntity 类型生成验证器列表。
+   * 理念 14：Transition 拥有 inputEntity 和 outputEntity（路径的输入和输出实体）。
+   * - inputEntity = 源锚点的输出状态（fromEntry.outputReq）
+   * - outputEntity = 目标锚点的输出状态（toEntry.outputReq）
+   *
+   * transition 的 action 使用目标锚点的 context 执行，产出目标锚点的 output。
+   * prompt 描述从 inputEntity 到 outputEntity 的转换。
+   *
+   * 理念 15：根据 outputEntity 类型生成验证器列表。
    */
   private buildTransition(
     from: Anchor,
     to: Anchor,
+    inputEntity: EntityRequirement,
+    outputEntity: EntityRequirement,
     guard: GuardCondition,
     availableTools: string[],
   ): Transition {
-    const inputDesc = from.inputEntities
-      .map((r) => `${r.type}${r.subtype ? `/${r.subtype}` : ''}`)
-      .join(', ');
-    const outputDesc = `${to.outputEntity.type}${to.outputEntity.subtype ? `/${to.outputEntity.subtype}` : ''}`;
+    // 理念 14：输入输出描述由 transition 的 inputEntity/outputEntity 提供
+    const inputDesc = `${inputEntity.type}${inputEntity.subtype ? `/${inputEntity.subtype}` : ''}`;
+    const outputDesc = `${outputEntity.type}${outputEntity.subtype ? `/${outputEntity.subtype}` : ''}`;
 
-    // P3 修复（理念 5 非模板化）：从锚点描述中拼接 prompt 而非固定模板。
-    // 输入输出由 inputEntities/outputEntity 描述，工具列表由 availableTools 提供。
+    // 理念 5 非模板化：从实体需求描述中拼接 prompt
     const toolHint = availableTools.length > 0
       ? `\nUse only these tools: ${availableTools.join(', ')}.`
       : '';
     const promptTemplate =
-      `Transform ${inputDesc || 'input'} into ${outputDesc}.` +
-      `\nGoal: ${to.outputEntity.description}` +
-      `\nProduce a ${to.outputEntity.type} entity as output.` +
+      `Transform ${inputDesc} into ${outputDesc}.` +
+      `\nGoal: ${outputEntity.description}` +
+      `\nProduce a ${outputEntity.type} entity as output.` +
       toolHint;
 
-    // 理念 15：根据目标锚点 outputEntity 类型生成验证器
-    const verifiers = this.generateVerifiers(to);
+    // 理念 15：根据 outputEntity 类型生成验证器
+    const verifiers = this.generateVerifiers(outputEntity);
 
     return {
       from: from.id,
@@ -755,30 +755,33 @@ If no tool can do this directly, return []`;
       // 理念 14：action 由工厂创建（Task 8：assembleEFSM 注入占位 action，
       // WorkflowEngine.runAnchorChain 在 driveEFSM 前覆盖为真实 6 步执行 action）
       action: createPlaceholderTransitionAction(),
+      inputEntity,
+      outputEntity,
       promptTemplate,
       availableTools,
-      maxRounds: 10,
+      maxRounds: 5,
       verifiers,
     };
   }
 
   /**
-   * 理念 15：根据目标锚点 outputEntity 类型生成验证器列表
+   * 理念 15：根据 transition 的 outputEntity 类型生成验证器列表
    *
    * 验证策略：
    * - output_exists: 验证产出了 output 实体（所有非起始锚点）
    * - output_non_empty: 验证 output 内容非空
-   * - output_type_match: 验证 output 类型与锚点期望匹配
+   * - output_type_match: 验证 output 类型与 transition.outputEntity 匹配
    * - file_exists: 当 outputEntity 描述涉及文件操作时验证文件存在
    * - file_is_valid: 当 outputEntity 描述涉及图片/文件下载时验证文件有效性
    *
    * 公开方法：供 WorkflowEngine 在单锚点 fallback 路径中调用，
    * 为无 transition 的单锚点 EFSM 生成验证器
+   *
+   * 理念 14：outputEntity 已从 Anchor 迁移到 Transition，此方法接收 EntityRequirement。
    */
-  generateVerifiers(targetAnchor: Anchor): string[] {
+  generateVerifiers(outputReq: EntityRequirement): string[] {
     const verifiers: string[] = ['output_exists', 'output_non_empty'];
-    const outputType = targetAnchor.outputEntity.type;
-    const desc = (targetAnchor.outputEntity.description || '').toLowerCase();
+    const desc = (outputReq.description || '').toLowerCase();
 
     // 类型匹配验证
     verifiers.push('output_type_match');

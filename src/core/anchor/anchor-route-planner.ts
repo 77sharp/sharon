@@ -131,20 +131,17 @@ export class AnchorRoutePlanner {
   }
 
   /**
-   * 根据中间实体构建 Anchor
+   * 根据中间实体构建 Anchor（理念 14：Anchor 纯声明式，无 outputEntity）
    *
-   * 参考 anchor-planner.ts 中的 buildAnchorWithTools 模式：
    * - id: middle_anchor_${randomUUID().slice(0,8)}
    * - name: ${start.type} -> ${middleEntity.type}
    * - inputEntities: [toRequirement(start)]
-   * - outputEntity: toRequirement(middleEntity)
    */
   private buildAnchor(start: DataEntity, middle: DataEntity): Anchor {
     return {
       id: `middle_anchor_${randomUUID().slice(0, 8)}`,
       name: `${start.type} -> ${middle.type}`,
       inputEntities: [this.toRequirement(start)],
-      outputEntity: this.toRequirement(middle, false),
     };
   }
 

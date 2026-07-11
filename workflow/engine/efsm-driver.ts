@@ -44,8 +44,9 @@ export interface DriveEFSMDeps {
   /**
    * 失败时生成备用子 EFSM（理念 6）；返回 null 表示无备用路径
    * failureReason 携带失败原因（如验证失败的具体错误信息），供 replan 增强 prompt
+   * failedTransition 携带失败的转换（理念 14：从 transition 获取 outputEntity 需求）
    */
-  onFailureReplan?: (failed: Anchor, failureReason?: string) => Promise<EFSMDefinition | null>;
+  onFailureReplan?: (failed: Anchor, failureReason?: string, failedTransition?: Transition) => Promise<EFSMDefinition | null>;
   /**
    * 状态验证器（理念 15）
    * 在锚点进入并执行 action 后，对 AnchorContext 进行状态验证
@@ -126,6 +127,7 @@ async function handleFailure(
   anchor: Anchor,
   error: unknown,
   ctx: FailureContext,
+  failedTransition?: Transition,
 ): Promise<{ handled: boolean; newCurrentId?: string }> {
   const {
     snapshots,
@@ -147,11 +149,12 @@ async function handleFailure(
   // 尝试备用路径（理念 6）
   // 将失败原因（如状态验证失败的具体错误）传递给 onFailureReplan，
   // 使 replanner 能感知失败原因并尝试不同的方法
+  // 理念 14：传递 failedTransition 使 replanner 能获取 outputEntity 需求
   const failureReason = error instanceof Error ? error.message : String(error);
   const attempts = (retryCount.get(anchor.id) ?? 0) + 1;
   retryCount.set(anchor.id, attempts);
   if (onFailureReplan && attempts <= maxRetriesPerAnchor) {
-    const altSub = await onFailureReplan(anchor, failureReason).catch(() => null);
+    const altSub = await onFailureReplan(anchor, failureReason, failedTransition).catch(() => null);
     if (altSub && altSub.anchors.length > 0) {
       const spliced = spliceAlternate(workingAnchors, workingTransitions, anchor.id, altSub);
       if (spliced) {
@@ -170,7 +173,7 @@ interface FailureContext {
   repository: EntityRepository;
   retryCount: Map<string, number>;
   failedIds: Set<string>;
-  onFailureReplan?: (failed: Anchor, failureReason?: string) => Promise<EFSMDefinition | null>;
+  onFailureReplan?: (failed: Anchor, failureReason?: string, failedTransition?: Transition) => Promise<EFSMDefinition | null>;
   maxRetriesPerAnchor: number;
   workingAnchors: Anchor[];
   workingTransitions: EFSMDefinition['transitions'];
@@ -237,7 +240,7 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
     // eslint-disable-next-line no-console
     showConcept(10, 'progress', [
       `进入锚点(状态检查点): ${anchor.id} (${anchor.name})`,
-      `outputEntity 类型: ${anchor.outputEntity.type}`,
+      `inputEntities 类型: ${anchor.inputEntities.map((e) => e.type).join(', ') || '(无)'}`,
     ], `${anchor.name} — 锚点进入（理念14：锚点不执行操作）`);
     onStatusChange?.(currentId, 'active');
 
@@ -306,7 +309,7 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
         `createContext 在目标锚点 ${destAnchor.id} 抛错: ${(error as Error).message}`,
         '回退到上一快照 + 触发 onFailureReplan 备用路径',
       ], '失败回退');
-      const r = await handleFailure(destAnchor, error, failureCtx);
+      const r = await handleFailure(destAnchor, error, failureCtx, chosen);
       if (r.handled && r.newCurrentId) {
         currentId = r.newCurrentId;
         usedAlternatePath = true;
@@ -341,7 +344,7 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
         '回退到上一快照 + 触发 onFailureReplan',
       ], 'Action 失败');
       onStatusChange?.(chosen.to, 'failed');
-      const r = await handleFailure(destAnchor, error, failureCtx);
+      const r = await handleFailure(destAnchor, error, failureCtx, chosen);
       if (r.handled && r.newCurrentId) {
         currentId = r.newCurrentId;
         usedAlternatePath = true;
@@ -377,7 +380,7 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
         const verifyError = new Error(
           `状态验证失败 [${chosen.to}]: ${verifyResult.reason || '未知'}`,
         );
-        const r = await handleFailure(destAnchor, verifyError, failureCtx);
+        const r = await handleFailure(destAnchor, verifyError, failureCtx, chosen);
         if (r.handled && r.newCurrentId) {
           currentId = r.newCurrentId;
           usedAlternatePath = true;
@@ -442,17 +445,22 @@ function spliceAlternate(
   workingTransitions.push(...altSub.transitions);
 
   // 连接备用子 EFSM 的终端 → 原下一锚点
+  // 理念 14：Transition 需要 inputEntity/outputEntity（从原失败出边继承）
   const altTerminal = altSub.anchors[altSub.anchors.length - 1];
   for (const nextId of nextIds) {
     if (nextId !== failedAnchorId) {
+      // 从原失败出边获取 inputEntity/outputEntity（保持路径连续性）
+      const origOutgoing = failedOutgoing.find((t) => t.to === nextId);
       workingTransitions.push({
         from: altTerminal.id,
         to: nextId,
         name: `${altTerminal.id}-->${nextId} (alt)`,
         action: async (ctx) => ctx,
+        inputEntity: origOutgoing?.inputEntity ?? { type: 'intermediate_data', mustExist: true, description: 'alt transition input' },
+        outputEntity: origOutgoing?.outputEntity ?? { type: 'draft_output', mustExist: false, description: 'alt transition output' },
         promptTemplate: '',
         availableTools: [],
-        maxRounds: 10,
+        maxRounds: 5,
         verifiers: [],
       });
     }

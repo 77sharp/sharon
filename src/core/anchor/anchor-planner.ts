@@ -196,7 +196,6 @@ export class AnchorPlanner {
       id: `anchor_${randomUUID().slice(0, 8)}`,
       name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
       inputEntities: [this.toRequirement(start)],
-      outputEntity: this.toRequirement(goal, false),
     };
   }
 
@@ -241,7 +240,6 @@ export class AnchorPlanner {
       id: `anchor_${randomUUID().slice(0, 8)}`,
       name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
       inputEntities: [this.toRequirement(start)],
-      outputEntity: this.toRequirement(goal, false),
     };
   }
 

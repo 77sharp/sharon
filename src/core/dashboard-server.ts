@@ -424,6 +424,36 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
 #planning-svg { display: block; margin: 0 auto; transform-origin: 0 0; }
 .pt-skip-hidden .pt-edge-skip { display: none; }
 .pt-skip-hidden .pt-edge-baseline { display: none; }
+/* 规划树锚点信息面板 */
+#pt-info-panel {
+  border-top: 1px solid var(--border-light); flex-shrink: 0;
+  max-height: 240px; overflow-y: auto; padding: 12px 16px;
+  font-size: 12px; display: none;
+}
+#pt-info-panel.show { display: block; }
+#pt-info-panel .pt-info-empty { color: var(--text-tertiary); }
+#pt-info-panel .pt-info-title {
+  font-size: 14px; font-weight: 700; color: var(--text);
+  margin-bottom: 8px; display: flex; align-items: center; gap: 8px;
+}
+#pt-info-panel .pt-info-title .pt-info-id {
+  font-family: monospace; background: var(--surface); padding: 2px 8px;
+  border-radius: 4px; border: 1px solid var(--border);
+}
+#pt-info-panel .pt-info-row {
+  display: flex; gap: 8px; padding: 3px 0; line-height: 1.5;
+}
+#pt-info-panel .pt-info-row .label {
+  min-width: 70px; color: var(--text-tertiary); flex-shrink: 0;
+}
+#pt-info-panel .pt-info-row .value { color: var(--text); word-break: break-word; }
+#pt-info-panel .pt-info-section {
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-light);
+}
+#pt-info-panel .pt-info-section h4 {
+  font-size: 11px; font-weight: 600; color: var(--text-secondary);
+  margin: 0 0 4px 0; text-transform: uppercase; letter-spacing: 0.5px;
+}
 </style>
 </head>
 <body>
@@ -502,6 +532,7 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
           </defs>
         </svg>
       </div>
+      <div id="pt-info-panel"><div class="pt-info-empty">点击规划树中的锚点查看详情</div></div>
     </div>
     <div class="tab-content" id="tab-timeline" style="display:none"><div class="empty">等待事件...</div></div>
   </div>
@@ -515,6 +546,8 @@ var entityList = [];
 var timelineEntries = [];
 var selectedAnchorId = null;
 var activeAnchorId = null;
+var selectedPtNodeId = null;
+var ptTreeModel = null;
 var planningSteps = [];
 var planningTree = null;
 var planningStack = [];
@@ -621,7 +654,7 @@ function renderGraph() {
     var py = offsetY + pos.y;
     var colors = statusColors[a.status] || statusColors.planned;
     var isSelected = aid === selectedAnchorId;
-    var label = a.name || (a.inputTypes.join(',') + ' \\u2192 ' + a.outputType);
+    var label = a.name || a.inputTypes.join(',') || a.id;
     if (label.length > 35) label = label.substring(0, 32) + '...';
 
     html += '<g class="node-group" data-anchor-id="' + escXml(aid) + '" transform="translate(' + px + ',' + py + ')">';
@@ -890,7 +923,7 @@ function handleEFSMGraph(d) {
 
     d.efsm.anchors.forEach(function(a) {
       anchors[a.id] = { anchor: a, status: 'planned', verification: null,
-        name: a.name, inputTypes: a.inputTypes || [], outputType: a.outputType };
+        name: a.name, inputTypes: a.inputTypes || [] };
       anchorOrder.push(a.id);
     });
     d.efsm.transitions.forEach(function(t) {
@@ -898,7 +931,8 @@ function handleEFSMGraph(d) {
       if (t.availableTools && t.availableTools.length > 0 && t.availableTools[0] !== '[\\u5168\\u90e8]') {
         label = t.availableTools.join(', ');
       }
-      edges.push({ from: t.from, to: t.to, label: label, tools: t.availableTools, maxRounds: t.maxRounds, verifiers: t.verifiers });
+      edges.push({ from: t.from, to: t.to, label: label, tools: t.availableTools, maxRounds: t.maxRounds, verifiers: t.verifiers,
+        inputType: t.inputType, inputDescription: t.inputDescription, outputType: t.outputType, outputDescription: t.outputDescription });
     });
 
     document.getElementById('efsm-info').textContent = d.efsm.anchors.length + ' \\u951a\\u70b9 \\u00b7 ' + d.efsm.transitions.length + ' \\u8f6c\\u6362';
@@ -1003,11 +1037,8 @@ function renderAnchorDetail() {
   }
   html += '</div>';
 
-  html += '<div class="section"><h3>\\u8f93\\u51fa\\u5b9e\\u4f53</h3>';
-  html += '<div class="row"><span class="label">' + escXml(a.outputType) + '</span><span class="value">' + escXml(a.outputDescription) + '</span></div>';
-  html += '</div>';
-
-  // \\u67e5\\u627e\\u4e0e\\u8be5\\u951a\\u70b9\\u76f8\\u5173\\u7684 transition \\u4fe1\\u606f\\uff08\\u53ef\\u7528\\u5de5\\u5177\\u3001\\u9a8c\\u8bc1\\u5668\\u3001\\u6700\\u5927\\u8f6e\\u6570\\uff09
+  // 理念 14：Anchor 无 outputEntity，输出实体属于 Transition（路径）
+  // 查找与该锚点相关的 transition 信息（输入/输出实体、可用工具、验证器、最大轮数）
   var relatedEdges = edges.filter(function(e) { return e.from === selectedAnchorId || e.to === selectedAnchorId; });
   if (relatedEdges.length > 0) {
     html += '<div class="section"><h3>\\u8f6c\\u6362\\u4fe1\\u606f</h3>';
@@ -1015,6 +1046,13 @@ function renderAnchorDetail() {
       var isIncoming = e.to === selectedAnchorId;
       var dir = isIncoming ? '\\u2190 ' + e.from : e.to + ' \\u2192';
       html += '<div class="row"><span class="label">' + (isIncoming ? '\\u5165\\u8fb9' : '\\u51fa\\u8fb9') + '</span><span class="value" style="font-family:monospace;font-size:11px">' + escXml(dir) + '</span></div>';
+      // 理念 14：Transition 拥有 inputEntity 和 outputEntity
+      if (e.inputType) {
+        html += '<div class="row"><span class="label">\\u8f93\\u5165\\u5b9e\\u4f53</span><span class="value">' + escXml(e.inputType) + (e.inputDescription ? ' (' + escXml(e.inputDescription) + ')' : '') + '</span></div>';
+      }
+      if (e.outputType) {
+        html += '<div class="row"><span class="label">\\u8f93\\u51fa\\u5b9e\\u4f53</span><span class="value">' + escXml(e.outputType) + (e.outputDescription ? ' (' + escXml(e.outputDescription) + ')' : '') + '</span></div>';
+      }
       if (e.tools && e.tools.length > 0) {
         html += '<div class="row"><span class="label">\\u53ef\\u7528\\u5de5\\u5177</span><span class="value">' + escXml(e.tools.join(', ')) + '</span></div>';
       }
@@ -1280,7 +1318,6 @@ function buildAnchorPlanningModel() {
         e.efsmAnchorId = efsmA.id;
         e.status = (anchors[efsmA.id] && anchors[efsmA.id].status) || 'planned';
         e.inputType = (efsmA.inputTypes && efsmA.inputTypes[0]) || '';
-        e.outputType = efsmA.outputType || '';
       } else {
         e.status = 'planned';
       }
@@ -1431,9 +1468,6 @@ function buildTreeLayout() {
     leftX: totalW - rightPad - b1Size.w, leftY: baseY + b1Size.h / 2,
   };
 
-  // EFSM 索引计数器（跳过 1a）
-  var efsmIdx = 1;
-
   // 跟踪最高点
   var topY = baseY;
 
@@ -1467,23 +1501,16 @@ function buildTreeLayout() {
     var anchorY = midY + perp.y * perpOffset;
 
     var anchorId = nextId(depth);
-    var efsmAnchor = null;
-    var status = 'planned';
-    if (efsmIdx < efsmAnchors.length) {
-      efsmAnchor = efsmAnchors[efsmIdx++];
-      if (efsmAnchor) {
-        status = (anchors[efsmAnchor.id] && anchors[efsmAnchor.id].status) || 'planned';
-      }
-    }
+    // efsmAnchorId 和 status 稍后由 in-order 遍历映射（前序遍历顺序与 EFSM in-order 顺序不一致）
     nodes[anchorId] = {
       id: anchorId,
       x: anchorX - size.w / 2, y: anchorY - size.h / 2,
       w: size.w, h: size.h,
       type: step.middleSuggestion ? (step.middleSuggestion.type || 'intermediate_data') : 'intermediate_data',
       summary: step.middleSuggestion ? (step.middleSuggestion.summary || '') : '',
-      status: status, depth: depth, visualDepth: visualDepth,
+      status: 'planned', depth: depth, visualDepth: visualDepth,
       isStart: false, isEnd: false,
-      efsmAnchorId: efsmAnchor ? efsmAnchor.id : null,
+      efsmAnchorId: null,
       midX: anchorX, midY: anchorY,
       leftX: anchorX - size.w / 2, leftY: anchorY,
       rightX: anchorX + size.w / 2, rightY: anchorY,
@@ -1534,6 +1561,7 @@ function buildTreeLayout() {
       // 创建当前节点的锚点（位于父段中点上方）
       // 使用 segDepth（段树深度）而非 step.depth（规划步骤深度）
       var anchor = createAnchorNode(step, ax, ay, bx, by, segDepth);
+      node._uiNodeId = anchor.id; // 存储 UI 节点 ID，供 in-order 遍历映射
 
       // 创建父段链式边：fromNode → anchor、anchor → toNode
       edges.push({
@@ -1692,6 +1720,60 @@ function buildTreeLayout() {
     throw e;
   }
 
+  // 按 in-order 顺序建立 UI 节点与 EFSM 锚点的映射
+  // 前序遍历（processNode）创建 UI 节点的顺序是 2a→3a→3b，但 EFSM 锚点是 in-order 顺序 3a→2a→3b。
+  // 直接用递增索引会导致映射错位，因此遍历完成后按 in-order 重新映射。
+  var inOrderNodeIds = [];
+  function inOrderCollect(node) {
+    if (!node || !node.step) return;
+    var step = node.step;
+    if (step.decision !== 'recurse' || !step.middleSuggestion) return;
+
+    // 区分左子树（start→middle）和右子树（middle→goal）
+    var children = node.children || [];
+    var leftChild = null, rightChild = null;
+    var midType = step.middleSuggestion.type;
+    for (var ci = 0; ci < children.length; ci++) {
+      var child = children[ci];
+      if (child.step && child.step.decision === 'recurse' && child.step.middleSuggestion) {
+        if (child.step.goal.type === midType) {
+          leftChild = child;
+        } else if (child.step.start.type === midType) {
+          rightChild = child;
+        }
+      }
+    }
+    inOrderCollect(leftChild);
+    if (node._uiNodeId) {
+      inOrderNodeIds.push(node._uiNodeId);
+    }
+    inOrderCollect(rightChild);
+  }
+  inOrderCollect(planningTree);
+
+  // 按 in-order 顺序映射 EFSM 锚点（跳过 1a 和 1b）
+  var efsmMapIdx = 1; // 跳过 1a（起始锚点）
+  var efsmEndIdx = efsmAnchors.length - 1; // 跳过 1b（终止锚点）
+  inOrderNodeIds.forEach(function(nodeId) {
+    if (efsmMapIdx < efsmEndIdx) {
+      var efsmAnchor = efsmAnchors[efsmMapIdx++];
+      if (efsmAnchor && nodes[nodeId]) {
+        nodes[nodeId].efsmAnchorId = efsmAnchor.id;
+        nodes[nodeId].status = (anchors[efsmAnchor.id] && anchors[efsmAnchor.id].status) || 'planned';
+      }
+    }
+  });
+
+  // 更新链式边状态（反映目标节点的 EFSM 锚点状态）
+  // processNode 创建边时节点状态还是默认 'planned'，需要在此同步
+  edges.forEach(function(e) {
+    if (e.direct || e.baseline) return;
+    var toNode = nodes[e.toId];
+    if (toNode && toNode.efsmAnchorId) {
+      e.status = (anchors[toNode.efsmAnchorId] && anchors[toNode.efsmAnchorId].status) || 'pending';
+    }
+  });
+
   var minX = leftPad - 30;
   var maxX = totalW - rightPad + 30;
   var minY = topY - 30;
@@ -1738,6 +1820,7 @@ function renderPlanningTree() {
   // 适配层：把新的 buildTreeLayout 输出包装成旧 buildAnchorPlanningModel 的形状
   // 这样下方渲染代码（model.anchors, model.transitions）可以保持不变
   var treeModel = buildTreeLayout();
+  ptTreeModel = treeModel;
   if (!treeModel) {
     el.style.display = 'none';
     emptyEl.style.display = '';
@@ -1858,7 +1941,7 @@ function renderPlanningTree() {
     var status = e.status || 'planned';
     var sc = nodeStatusStyle[status] || nodeStatusStyle.planned;
     var isActive = status === 'active';
-    var isSelected = e.efsmAnchorId && e.efsmAnchorId === selectedAnchorId;
+    var isSelected = e.id === selectedPtNodeId;
     var rectW = e.w, rectH = e.h;
     var px = e.x, py = e.y;
 
@@ -1937,19 +2020,124 @@ function renderPlanningTree() {
     applyPtTransform();
   }
 
-  // === 4. 节点点击 → 选中锚点（联动 EFSM 主图）===
-  el.querySelectorAll('.pt-node[data-anchor-id]').forEach(function(g) {
+  // === 4. 节点点击 → 选中锚点（显示信息面板 + 联动 EFSM 主图）===
+  el.querySelectorAll('.pt-node').forEach(function(g) {
     g.addEventListener('click', function(e) {
       e.stopPropagation();
+      var entityId = g.getAttribute('data-entity-id');
       var aid = g.getAttribute('data-anchor-id');
+      selectedPtNodeId = entityId;
+      // 如果有关联的 EFSM 锚点，联动主图和锚点详情 tab
       if (aid) {
         selectedAnchorId = aid;
         renderGraph();
         renderAnchorDetail();
-        renderPlanningTree();
       }
+      renderPtAnchorInfo();
+      renderPlanningTree();
     });
   });
+}
+
+// ===== 规划树锚点信息面板 =====
+function renderPtAnchorInfo() {
+  var el = document.getElementById('pt-info-panel');
+  if (!el) return;
+
+  if (!selectedPtNodeId || !ptTreeModel || !ptTreeModel.nodes[selectedPtNodeId]) {
+    el.className = '';
+    el.innerHTML = '<div class="pt-info-empty">点击规划树中的锚点查看详情</div>';
+    return;
+  }
+
+  var node = ptTreeModel.nodes[selectedPtNodeId];
+  var statusLabels = {
+    planned: '待执行', active: '运行中', done: '已完成',
+    failed: '失败', alternate: '备用路径', pending: '待执行',
+  };
+  var status = node.status || 'planned';
+  var statusLabel = statusLabels[status] || status;
+
+  var html = '<div class="pt-info-title">';
+  html += '<span class="pt-info-id">' + escXml(node.id) + '</span>';
+  if (node.isStart) html += '<span class="badge done">起始锚点</span>';
+  if (node.isEnd) html += '<span class="badge planned">目标锚点</span>';
+  html += '</div>';
+
+  html += '<div class="pt-info-row"><span class="label">状态</span><span class="value">' + escXml(statusLabel) + '</span></div>';
+  html += '<div class="pt-info-row"><span class="label">实体类型</span><span class="value">' + escXml(node.type || '(未知)') + '</span></div>';
+  if (node.summary) {
+    html += '<div class="pt-info-row"><span class="label">摘要</span><span class="value">' + escXml(node.summary) + '</span></div>';
+  }
+  html += '<div class="pt-info-row"><span class="label">规划深度</span><span class="value">L' + (node.visualDepth || 0) + ' (depth=' + (node.depth || 0) + ')</span></div>';
+
+  // 关联的 EFSM 锚点信息
+  if (node.efsmAnchorId && anchors[node.efsmAnchorId]) {
+    var ea = anchors[node.efsmAnchorId];
+    var a = ea.anchor;
+    html += '<div class="pt-info-section"><h4>EFSM 锚点详情</h4>';
+    html += '<div class="pt-info-row"><span class="label">锚点 ID</span><span class="value" style="font-family:monospace;font-size:11px">' + escXml(a.id) + '</span></div>';
+    if (a.name) {
+      html += '<div class="pt-info-row"><span class="label">名称</span><span class="value">' + escXml(a.name) + '</span></div>';
+    }
+
+    // 输入实体
+    if (a.inputTypes && a.inputTypes.length > 0) {
+      html += '<div class="pt-info-row"><span class="label">输入实体</span><span class="value">';
+      a.inputTypes.forEach(function(t, i) {
+        var desc = a.inputDescriptions ? (a.inputDescriptions[i] || '') : '';
+        html += escXml(t) + (desc ? ' (' + escXml(desc) + ')' : '') + '<br/>';
+      });
+      html += '</span></div>';
+    }
+
+    // 理念 14：Anchor 无 outputEntity，输出实体属于 Transition（路径）
+    // 验证结果
+    if (ea.verification) {
+      var valid = ea.verification.valid;
+      html += '<div class="pt-info-row"><span class="label">验证</span><span class="value" style="color:' + (valid ? '#5B9F8E' : '#C75050') + ';font-weight:500">' + (valid ? '通过' : '失败') + (ea.verification.reason ? ' — ' + escXml(ea.verification.reason) : '') + '</span></div>';
+    }
+    html += '</div>';
+
+    // 相关 transition 信息
+    var relatedEdges = edges.filter(function(e) { return e.from === node.efsmAnchorId || e.to === node.efsmAnchorId; });
+    if (relatedEdges.length > 0) {
+      html += '<div class="pt-info-section"><h4>转换信息</h4>';
+      relatedEdges.forEach(function(e) {
+        var isIncoming = e.to === node.efsmAnchorId;
+        var dir = isIncoming ? '入边 ← ' + e.from : '出边 → ' + e.to;
+        html += '<div class="pt-info-row"><span class="label">' + (isIncoming ? '入边' : '出边') + '</span><span class="value" style="font-family:monospace;font-size:11px">' + escXml(dir) + '</span></div>';
+        // 理念 14：Transition 拥有 inputEntity 和 outputEntity
+        if (e.inputType) {
+          html += '<div class="pt-info-row"><span class="label">输入实体</span><span class="value">' + escXml(e.inputType) + (e.inputDescription ? ' (' + escXml(e.inputDescription) + ')' : '') + '</span></div>';
+        }
+        if (e.outputType) {
+          html += '<div class="pt-info-row"><span class="label">输出实体</span><span class="value">' + escXml(e.outputType) + (e.outputDescription ? ' (' + escXml(e.outputDescription) + ')' : '') + '</span></div>';
+        }
+        if (e.tools && e.tools.length > 0) {
+          html += '<div class="pt-info-row"><span class="label">可用工具</span><span class="value">' + escXml(e.tools.join(', ')) + '</span></div>';
+        }
+        if (e.maxRounds) {
+          html += '<div class="pt-info-row"><span class="label">最大轮数</span><span class="value">' + e.maxRounds + '</span></div>';
+        }
+        if (e.verifiers && e.verifiers.length > 0) {
+          html += '<div class="pt-info-row"><span class="label">验证器</span><span class="value">' + escXml(e.verifiers.join(', ')) + '</span></div>';
+        }
+      });
+      html += '</div>';
+    }
+  } else if (node.efsmAnchorId) {
+    html += '<div class="pt-info-section"><h4>EFSM 锚点</h4>';
+    html += '<div class="pt-info-row"><span class="label">锚点 ID</span><span class="value" style="font-family:monospace;font-size:11px">' + escXml(node.efsmAnchorId) + '</span></div>';
+    html += '</div>';
+  } else {
+    html += '<div class="pt-info-section"><h4>提示</h4>';
+    html += '<div class="pt-info-row"><span class="value" style="color:var(--text-tertiary)">该锚点尚未映射到 EFSM 执行锚点（可能是规划阶段的端点或未执行到的中间锚点）</span></div>';
+    html += '</div>';
+  }
+
+  el.className = 'show';
+  el.innerHTML = html;
 }
 
 function escXml(str) {

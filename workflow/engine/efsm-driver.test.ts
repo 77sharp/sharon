@@ -22,7 +22,6 @@ function makeAnchor(id: string, name: string = id): Anchor {
     id,
     name,
     inputEntities: [],
-    outputEntity: { type: 'draft_output', mustExist: false, description: '' },
   };
 }
 
@@ -73,6 +72,8 @@ function makeTransition(
     name: `${from}->${to}`,
     action,
     guard,
+    inputEntity: { type: 'intermediate_data', mustExist: true, description: 'transition input' },
+    outputEntity: { type: 'draft_output', mustExist: false, description: 'transition output' },
     promptTemplate: '',
     availableTools: [],
     maxRounds: 5,
@@ -426,5 +427,49 @@ describe('driveEFSM', () => {
     expect(result.goalReached).toBe(true);
     // lastOutput 来自 a3p 的 context（transition a2p->a3p 的 action 产出 out-a3p）
     expect(result.lastOutput?.id).toBe('out-a3p');
+  });
+
+  it('executes multi-anchor linear chain in order (理念 17: 从端点依次执行)', async () => {
+    // 模拟 DFS in-order 规划树：1a → 5a → 4a → 5b → 1b
+    // assembleEFSM 在 entries 前插入 1a，transitions 为线性链
+    const a1 = makeAnchor('a1', '1a: start');
+    const a5a = makeAnchor('a5a', '5a');
+    const a4a = makeAnchor('a4a', '4a');
+    const a5b = makeAnchor('a5b', '5b');
+    const a1b = makeAnchor('a1b', '1b: goal');
+    const efsm: EFSMDefinition = {
+      anchors: [a1, a5a, a4a, a5b, a1b],
+      transitions: [
+        makeTransition('a1', 'a5a'),  // 起始锚点 guard always true
+        makeTransition('a5a', 'a4a'),
+        makeTransition('a4a', 'a5b'),
+        makeTransition('a5b', 'a1b'),
+      ],
+      start: 'a1',
+      goal: {
+        description: 'a1b produced output',
+        evaluate: (entities) => entities.some((e) => e.provenance?.anchorId === 'a1b'),
+      },
+    };
+
+    const repo = makeRepo();
+    const anchorLog: string[] = [];
+    const result = await driveEFSM({
+      efsm,
+      repository: repo,
+      snapshots: [],
+      createContext: (anchor) => createMockContext(anchor, repo),
+      onAnchorExecuted: (anchorId) => {
+        anchorLog.push(anchorId);
+      },
+    });
+
+    // 理念 17：从端点(1a)依次执行所有已确认路径
+    // onAnchorExecuted 按目标锚点完成顺序记录：
+    // a1 是状态检查点（无 action）→ 不记录
+    // a5a, a4a, a5b, a1b 依次完成 action → 按顺序记录
+    expect(anchorLog).toEqual(['a5a', 'a4a', 'a5b', 'a1b']);
+    expect(result.goalReached).toBe(true);
+    expect(result.lastOutput?.id).toBe('out-a1b');
   });
 });
