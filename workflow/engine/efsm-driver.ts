@@ -24,6 +24,7 @@ import type {
   DataEntity,
   EFSMDefinition,
   Snapshot,
+  SystemState,
   EntityRepository,
   Transition,
 } from '../../src/core/anchor/types.js';
@@ -67,6 +68,20 @@ export interface DriveEFSMDeps {
     status: 'active' | 'done' | 'failed' | 'alternate',
     verificationResult?: { valid: boolean; reason?: string },
   ) => void;
+  /**
+   * 是否启用状态快照（Part I Task 8）
+   * @default false
+   */
+  enableStateSnapshot?: boolean;
+  /**
+   * 状态栈引用（Part I Task 8）
+   */
+  stateStack?: SystemState[];
+  /**
+   * 弹出状态栈并恢复（Part I Task 8）
+   * 由 WorkflowEngine 注入
+   */
+  popStateFn?: (repository: EntityRepository) => boolean;
 }
 
 /** driveEFSM 结果 */
@@ -121,6 +136,36 @@ function createDefaultContext(anchor: Anchor): AnchorContext {
 }
 
 /**
+ * 失败上下文（Part I Task 8：扩展以支持状态快照回退）
+ */
+interface FailureContext {
+  snapshots: Snapshot[];
+  repository: EntityRepository;
+  retryCount: Map<string, number>;
+  failedIds: Set<string>;
+  onFailureReplan?: (failed: Anchor, failureReason?: string, failedTransition?: Transition) => Promise<EFSMDefinition | null>;
+  maxRetriesPerAnchor: number;
+  workingAnchors: Anchor[];
+  workingTransitions: EFSMDefinition['transitions'];
+  /**
+   * 是否启用状态快照（Part I Task 8）
+   * - 默认 false：仅回退 entities
+   * - true：使用 WorkflowEngine.stateStack 完整回退
+   */
+  enableStateSnapshot?: boolean;
+  /**
+   * 状态栈引用（Part I Task 8）
+   * 启用状态快照时使用
+   */
+  stateStack?: SystemState[];
+  /**
+   * 弹出状态栈并恢复（Part I Task 8）
+   * 由 WorkflowEngine 注入
+   */
+  popStateFn?: (repository: EntityRepository) => boolean;
+}
+
+/**
  * 失败处理：回退到上一快照，尝试备用路径；返回是否已切到备用路径及新的 currentId
  */
 async function handleFailure(
@@ -139,11 +184,17 @@ async function handleFailure(
     workingAnchors,
     workingTransitions,
   } = ctx;
+  const { enableStateSnapshot, popStateFn } = ctx;
 
-  // 失败回退到上一快照
-  const prev = snapshots[snapshots.length - 1];
-  if (prev) {
-    repository.restore(prev.entities);
+  // 失败回退：Part I Task 8 - 启用状态快照时使用 stateStack 完整恢复
+  if (enableStateSnapshot && popStateFn) {
+    popStateFn(repository);
+  } else {
+    // 向后兼容：仅恢复 entities
+    const prev = snapshots[snapshots.length - 1];
+    if (prev) {
+      repository.restore(prev.entities);
+    }
   }
 
   // 尝试备用路径（理念 6）
@@ -166,17 +217,6 @@ async function handleFailure(
 
   // 无备用路径或重试耗尽：重新抛出
   throw error;
-}
-
-interface FailureContext {
-  snapshots: Snapshot[];
-  repository: EntityRepository;
-  retryCount: Map<string, number>;
-  failedIds: Set<string>;
-  onFailureReplan?: (failed: Anchor, failureReason?: string, failedTransition?: Transition) => Promise<EFSMDefinition | null>;
-  maxRetriesPerAnchor: number;
-  workingAnchors: Anchor[];
-  workingTransitions: EFSMDefinition['transitions'];
 }
 
 /**
@@ -220,6 +260,10 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
     maxRetriesPerAnchor,
     workingAnchors,
     workingTransitions,
+    // Part I Task 8：传递状态快照配置
+    enableStateSnapshot: deps.enableStateSnapshot,
+    stateStack: deps.stateStack,
+    popStateFn: deps.popStateFn,
   };
 
   // driveEFSM 启动：进入 EFSM 主循环

@@ -269,6 +269,74 @@ export class RoutePlanner {
   entityLabel(entity: DataEntity): string {
     return entity.summary ? `${entity.type}(${entity.summary})` : entity.type;
   }
+
+  /**
+   * 递归终止判定（Part II Task 16）
+   *
+   * 由 AnchorPlannerModule.planRecursive 在每层递归开始前调用，
+   * 当任意终止条件命中时返回 stop=true，使规划器停止向下递归。
+   *
+   * 5 种终止条件（按优先级顺序）：
+   * 1. route_direct   - RoutePlanner 已找到直达工具
+   * 2. llm_empty      - LLM 没有返回任何中间锚点候选（无法继续二分）
+   * 3. low_importance - 所有候选中间实体的重要性都低于阈值
+   * 4. duplicate_types - 候选中已包含 start/goal 同样的类型（避免无限循环）
+   * 5. max_depth_reached - 达到最大递归深度
+   *
+   * @param startEntities 起始实体列表
+   * @param goalEntities 目标实体列表
+   * @param candidates LLM 推荐的中间锚点候选
+   * @param llmResponse LLM 响应元数据
+   * @param depth 当前递归深度
+   * @param maxDepth 最大允许递归深度
+   * @returns 终止判定
+   */
+  shouldStopRecursion(
+    startEntities: DataEntity[],
+    goalEntities: DataEntity[],
+    candidates: DataEntity[],
+    llmResponse: { empty: boolean; entities: DataEntity[] },
+    depth: number,
+    maxDepth: number = 3,
+  ): { stop: boolean; reason: string } {
+    // 1. RoutePlanner 已找到直达工具
+    const route = this.planRoute(startEntities, goalEntities);
+    if (route.direct) {
+      return { stop: true, reason: 'route_direct' };
+    }
+
+    // 2. LLM 未返回任何候选中间锚点
+    if (llmResponse?.empty || candidates.length === 0) {
+      return { stop: true, reason: 'llm_empty' };
+    }
+
+    // 3. 所有候选实体的 importance 都低于阈值
+    //    简化实现：所有候选与 start/goal 共享 type 时视为 low_importance
+    //    （真实打分由 ImportanceScorer 负责，调用方可过滤后再传入 candidates）
+    const startTypes = new Set(startEntities.map((e) => e.type));
+    const goalTypes = new Set(goalEntities.map((e) => e.type));
+    const allLowImportance = candidates.every(
+      (c) => startTypes.has(c.type) || goalTypes.has(c.type),
+    );
+    if (allLowImportance) {
+      return { stop: true, reason: 'low_importance' };
+    }
+
+    // 4. 候选中已包含 start/goal 同样的类型
+    const hasDuplicateType = candidates.some(
+      (c) => startTypes.has(c.type) || goalTypes.has(c.type),
+    );
+    if (hasDuplicateType) {
+      return { stop: true, reason: 'duplicate_types' };
+    }
+
+    // 5. 达到最大递归深度
+    if (depth >= maxDepth) {
+      return { stop: true, reason: 'max_depth_reached' };
+    }
+
+    return { stop: false, reason: '' };
+  }
 }
 
 export default RoutePlanner;

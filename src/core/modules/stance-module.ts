@@ -17,8 +17,8 @@ export class StanceModule implements IModule {
   readonly name = 'stance';
 
   private ctx: ModuleContext | null = null;
-  /** 是否启用 LLM 驱动转换（默认 false，指令式注入） */
-  private useLlm = false;
+  /** 是否启用 LLM 驱动转换（Part II Task 18：默认 true） */
+  private useLlm = true;
 
   async initialize(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
@@ -77,7 +77,7 @@ ${draftText}`;
     return this.makeFinal(content, draft, stance, false);
   }
 
-  /** 格式化 stance 指令前缀 */
+  /** 格式化 stance 指令前缀（Part II Task 18.2：支持结构化 content） */
   private formatStanceDirective(stanceContent: unknown): string {
     if (typeof stanceContent === 'string') {
       return stanceContent.trim() ? `[${stanceContent.trim()}]` : '';
@@ -85,8 +85,15 @@ ${draftText}`;
     if (stanceContent && typeof stanceContent === 'object') {
       const rec = stanceContent as Record<string, unknown>;
       const parts: string[] = [];
+      // Part II Task 18.2：结构化 stance 支持
       if (typeof rec.tone === 'string' && rec.tone.trim()) parts.push(`tone: ${rec.tone.trim()}`);
       if (typeof rec.style === 'string' && rec.style.trim()) parts.push(`style: ${rec.style.trim()}`);
+      if (typeof rec.persona === 'string' && rec.persona.trim()) parts.push(`persona: ${rec.persona.trim()}`);
+      if (Array.isArray(rec.constraints) && rec.constraints.length > 0) {
+        parts.push(`constraints: ${rec.constraints.filter((c: unknown) => typeof c === 'string').join('; ')}`);
+      } else if (typeof rec.constraints === 'string' && rec.constraints.trim()) {
+        parts.push(`constraints: ${rec.constraints.trim()}`);
+      }
       return parts.length ? `[${parts.join(', ')}]` : '';
     }
     return '';

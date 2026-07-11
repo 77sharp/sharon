@@ -59,8 +59,18 @@ export class ImportanceScorer {
    * 计算单个实体的重要性分数
    * @param entity 待评分的实体
    * @param repository 当前仓库（用于依赖链深度计算）
+   * @param taskContext 可选的任务上下文（Part II Task 17：任务相关性评分）
+   *                    - startTypes: 起始锚点实体类型集合
+   *                    - goalTypes:  目标锚点实体类型集合
    */
-  score(entity: DataEntity, repository?: { findById: (id: string) => DataEntity | undefined }): number {
+  score(
+    entity: DataEntity,
+    repository?: { findById: (id: string) => DataEntity | undefined },
+    taskContext?: {
+      startTypes: Set<DataEntityType>;
+      goalTypes: Set<DataEntityType>;
+    },
+  ): number {
     let base = this.typeBase[entity.type] ?? 0.5;
 
     // 1. 依赖链深度加成：距 user_input 越近越高
@@ -89,6 +99,18 @@ export class ImportanceScorer {
     // 4. 标签加成：含 'critical' / 'important' 标签 +0.1
     if (entity.tags?.some((t) => ['critical', 'important', 'pinned'].includes(t))) {
       base += 0.1;
+    }
+
+    // 5. Part II Task 17：任务相关性评分
+    //    命中 startTypes/goalTypes 的实体更相关（×1.5）；
+    //    未命中的视为边缘信息（×0.5）
+    //    变化幅度加成：与 start 不同类型的实体加分（"实体变化"是规划的核心）
+    if (taskContext) {
+      const isStartType = taskContext.startTypes.has(entity.type);
+      const isGoalType = taskContext.goalTypes.has(entity.type);
+      const taskRelevance = isStartType || isGoalType ? 1.5 : 0.5;
+      const changeMagnitudeBoost = isStartType ? 0 : 0.2;
+      base = base * taskRelevance + changeMagnitudeBoost;
     }
 
     // 钳位到 0-1

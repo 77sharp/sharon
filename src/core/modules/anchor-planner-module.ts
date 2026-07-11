@@ -131,7 +131,7 @@ export class AnchorPlannerModule implements IModule {
   async plan(start: DataEntity, goal: DataEntity, failureReason?: string): Promise<EFSMDefinition> {
     const pc = this.buildPlanningContext(failureReason);
     const anchorEntries = await this.planRecursive(start, goal, 0, pc);
-    return this.assembleEFSM(anchorEntries, goal);
+    return this.assembleEFSM(anchorEntries, goal, pc.tools);
   }
 
   /**
@@ -625,7 +625,11 @@ If no tool can do this directly, return []`;
    * 之前的 bug：多锚点情况下第一个 entry 被当作 start anchor（状态检查点），
    * 导致第一个转换路径从未被执行。
    */
-  private assembleEFSM(entries: AnchorEntry[], goalEntity: DataEntity): EFSMDefinition {
+  private assembleEFSM(
+    entries: AnchorEntry[],
+    goalEntity: DataEntity,
+    tools: ToolDescription[] = [],
+  ): EFSMDefinition {
     // 理念 5（第12行）：自然语言任务同样是前后两个锚点的情景转换
     // 理念 17：始终添加起始端点锚点(1a)，确保从端点开始依次执行所有已确认路径
     const firstEntry = entries[0];
@@ -661,6 +665,9 @@ If no tool can do this directly, return []`;
     const anchors = allEntries.map((e) => e.anchor);
     const startAnchorId = anchors[0]?.id ?? '';
     const toolsByAnchorId = new Map<string, string[]>(allEntries.map((e) => [e.anchor.id, e.tools]));
+    // Part II Task 15：识别"对话任务"——纯生成 final_output 的 1a→1b EFSM，
+    // transition.maxRounds=0 避免不必要的工具调用
+    const isPureDialogueTask = this.isPureDialogueEFSM(allEntries, tools);
     const transitions: Transition[] = [];
     for (let i = 0; i < allEntries.length - 1; i++) {
       const fromEntry = allEntries[i];
@@ -685,6 +692,7 @@ If no tool can do this directly, return []`;
         toEntry.outputReq,
         guard,
         toolsByAnchorId.get(toEntry.anchor.id) ?? [],
+        isPureDialogueTask ? 0 : undefined,
       );
       transitions.push(transition);
     }
@@ -729,6 +737,7 @@ If no tool can do this directly, return []`;
     outputEntity: EntityRequirement,
     guard: GuardCondition,
     availableTools: string[],
+    maxRoundsOverride?: number,
   ): Transition {
     // 理念 14：输入输出描述由 transition 的 inputEntity/outputEntity 提供
     const inputDesc = `${inputEntity.type}${inputEntity.subtype ? `/${inputEntity.subtype}` : ''}`;
@@ -753,15 +762,47 @@ If no tool can do this directly, return []`;
       name: `${from.id}-->${to.id}`,
       guard,
       // 理念 14：action 由工厂创建（Task 8：assembleEFSM 注入占位 action，
-      // WorkflowEngine.runAnchorChain 在 driveEFSM 前覆盖为真实 6 步执行 action）
+      // WorkflowEngine.runAnchorChain 在 driveEFSM 前覆盖为真实 4 步执行 action）
       action: createPlaceholderTransitionAction(),
       inputEntity,
       outputEntity,
       promptTemplate,
       availableTools,
-      maxRounds: 5,
+      // Part II Task 15：对话任务可显式传入 0（不允许工具调用）
+      maxRounds: maxRoundsOverride ?? 5,
       verifiers,
     };
+  }
+
+  /**
+   * 识别 EFSM 是否为"纯对话任务"（Part II Task 15）
+   *
+   * 判定条件：
+   * 1. EFSM 仅 2 锚点（1a + 1b）
+   * 2. 1b 的可用工具全部为内禀能力（如 generate_final_output）
+   * 3. 1b 的 outputReq 类型为 final_output / draft_output
+   *
+   * @returns true 表示这是纯对话任务，应将 transition.maxRounds 设为 0
+   */
+  private isPureDialogueEFSM(
+    entries: AnchorEntry[],
+    availableTools: ToolDescription[],
+  ): boolean {
+    // 1. 仅 2 锚点（1a + 1b）
+    if (entries.length !== 2) return false;
+
+    // 2. 1b 的 outputReq 类型为 final_output / draft_output
+    const lastEntry = entries[1];
+    const outType = lastEntry?.outputReq?.type;
+    if (outType !== 'final_output' && outType !== 'draft_output') return false;
+
+    // 3. 1b 的可用工具全部为内禀能力
+    const intrinsicNames = new Set(
+      availableTools.filter((t) => t.kind === 'intrinsic').map((t) => t.name),
+    );
+    const usedTools = lastEntry?.tools ?? [];
+    if (usedTools.length === 0) return true; // 无工具 = 纯对话
+    return usedTools.every((t) => intrinsicNames.has(t));
   }
 
   /**

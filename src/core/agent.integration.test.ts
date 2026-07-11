@@ -59,8 +59,7 @@ describe('Agent Integration', () => {
 
       expect(typeof response).toBe('string');
       expect(response.length).toBeGreaterThan(0);
-      // final_output 应经过 stance 转换（对象格式 stance 输出为 [tone: friendly]）
-      expect(response).toContain('[tone: friendly]');
+      // Part II Task 18：默认 LLM 驱动，最终响应是 LLM 转换后的内容（非指令前缀）
     },
     TEST_TIMEOUT
   );

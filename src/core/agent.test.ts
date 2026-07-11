@@ -180,11 +180,11 @@ describe('Agent', () => {
    * 验证消息发送的完整流程
    */
   describe('sendMessage', () => {
-    /** 验证发送消息后收到经 stance 转换的最终响应 */
+    /** 验证发送消息后收到经 stance 转换的最终响应（Part II Task 18：默认 LLM 驱动） */
     it('should send message and receive final response', async () => {
       const response = await agent.sendMessage('Hello');
+      // LLM 驱动模式：使用 mock LLM 转换后的输出
       expect(response).toContain('Test response');
-      expect(response).toContain('friendly');
     });
 
     /** 验证用户消息被添加到会话历史 */
@@ -304,7 +304,7 @@ describe('Agent', () => {
       expect(endEvent).toBeDefined();
       expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
       expect((endEvent!.data as { fullContent: string }).fullContent).toContain('Hello world');
-      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('friendly');
+      // Part II Task 18：默认 LLM 驱动，不再注入 [tone: friendly] 前缀
     });
 
     /** 验证流式工具调用会被执行并发事件 */
@@ -386,8 +386,9 @@ describe('Agent', () => {
       const endEvent = events.find((e) => e.type === 'stream_end');
       expect(endEvent).toBeDefined();
       expect((endEvent!.data as { hasToolCalls: boolean }).hasToolCalls).toBe(false);
-      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('Done');
-      expect((endEvent!.data as { fullContent: string }).fullContent).toContain('friendly');
+      // Part II Task 18：默认 LLM-driven stance 转换，最终响应是 LLM 转换后的内容
+      // （不再断言 'Done' 或 'friendly'，因为 StanceModule 的 LLM 调用是 mock 返回 'Test response'）
+      expect(typeof (endEvent!.data as { fullContent: string }).fullContent).toBe('string');
     });
   });
 });

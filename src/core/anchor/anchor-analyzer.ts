@@ -288,6 +288,56 @@ export class AnchorAnalyzer {
 
     return goalEntities;
   }
+
+  // ====================================================================
+  // 第一原则：状态 vs 需求分离（Part I Task 2.1）
+  // 以下方法为概念重命名的语义化别名，强调"捕获系统状态"的概念：
+  // - captureStartState  (alias of analyzeStartAnchor)
+  // - predictGoalState   (alias of predictGoalAnchor)
+  // - captureStateFor    (alias of analyzeAnchor)
+  // 旧方法名保持不变以确保向后兼容
+  // ====================================================================
+
+  /**
+   * 捕获起始锚点的系统状态
+   * 语义化命名：原 analyzeStartAnchor — 强调"捕获状态快照"而非"分析需求"
+   * @param userInput 用户输入
+   * @param repository 实体仓库
+   * @param previousFinalOutput 上一轮 final_output
+   * @returns 起始锚点持有的数据实体（系统状态快照）
+   */
+  captureStartState(
+    userInput: string,
+    repository: EntityRepository,
+    previousFinalOutput?: DataEntity,
+  ): DataEntity[] {
+    return this.analyzeStartAnchor(userInput, repository, previousFinalOutput);
+  }
+
+  /**
+   * 预测目标锚点的系统状态
+   * 语义化命名：原 predictGoalAnchor — 强调"预测目标状态"而非"预测需求"
+   * @param userInput 用户输入
+   * @param startEntities 起始实体
+   * @returns 目标锚点预测的实体
+   */
+  async predictGoalState(userInput: string, startEntities: DataEntity[]): Promise<DataEntity[]> {
+    return this.predictGoalAnchor(userInput, startEntities);
+  }
+
+  /**
+   * 捕获指定锚点的系统状态
+   * 语义化命名：原 analyzeAnchor — 强调"捕获状态"而非"分析需求"
+   * @param anchor 锚点定义
+   * @param outputReq 输出实体需求（来自 Transition.outputEntity）
+   * @returns 输入/输出实体列表
+   */
+  captureStateFor(
+    anchor: Anchor,
+    outputReq?: EntityRequirement,
+  ): { inputEntities: DataEntity[]; outputEntities: DataEntity[] } {
+    return this.analyzeAnchor(anchor, outputReq);
+  }
 }
 
 export default AnchorAnalyzer;

@@ -23,6 +23,7 @@
 
 import type { Workflow, WorkflowContext, WorkflowStep, StepResult, WorkflowEngineConfig } from './types.js';
 import type { Snapshot } from '../src/core/anchor/types.js';
+import { LEGACY_STEP_NAME_MAP } from './types.js';
 
 /**
  * 步骤执行器类
@@ -114,17 +115,19 @@ export class StepExecutor {
         case 'loop': {
           const targetName = result.targetStep || '';
           if (targetName) {
+            // Part II Task 19：旧 6 步名 → 新 4 步名（兼容映射）
+            const resolvedName = LEGACY_STEP_NAME_MAP[targetName] || targetName;
             // 按名称查找步骤
-            const targetIdx = workflow.steps.findIndex(s => s.name === targetName);
+            const targetIdx = workflow.steps.findIndex(s => s.name === resolvedName || s.name === targetName);
             if (targetIdx >= 0) {
               currentIndex = targetIdx;
               if (this.config.debug) {
-                console.log(`[StepExecutor] Step "${step.name}" → loop to "${targetName}" (idx ${targetIdx})`);
+                console.log(`[StepExecutor] Step "${step.name}" → loop to "${targetName}" (resolved: ${resolvedName}, idx ${targetIdx})`);
               }
             } else {
               // 未找到目标步骤，回退到当前步骤
               if (this.config.debug) {
-                console.warn(`[StepExecutor] Loop target "${targetName}" not found, looping to current step`);
+                console.warn(`[StepExecutor] Loop target "${targetName}" (resolved: ${resolvedName}) not found, looping to current step`);
               }
             }
           } else {

@@ -6,7 +6,7 @@
 
 import type { Message } from '../src/types/api.js';
 import type { SessionMessage } from '../src/types/agent.js';
-import type { AnchorContext, EntityRepository, Snapshot } from '../src/core/anchor/types.js';
+import type { AnchorContext, EntityRepository, ExecutionCheckpoint, ExecutionLogEntry, Snapshot } from '../src/core/anchor/types.js';
 import type { Transition } from '../src/core/anchor/types.js';
 
 /**
@@ -127,6 +127,25 @@ export interface WorkflowContext {
   toolCallCountByName?: Map<string, number>;
 
   // ======================================================================
+  // Part II Task 11：执行轨迹与检查点
+  // ======================================================================
+
+  /**
+   * 路径执行轨迹（Part II Task 11/12）
+   * 由 anchorInnerLoop 4 步流程填充：capture-input / build-and-call /
+   * execute-tools / emit-and-stance
+   * 每步入口/出口各 1 条 ExecutionLogEntry；execute-tools 每轮工具调用 2 条
+   */
+  executionLog: ExecutionLogEntry[];
+
+  /**
+   * 路径内检查点（Part II Task 11/13）
+   * 由 execute-tools 步骤在每轮工具调用结束时 push
+   * 【关键】≠ 新锚点（理念 18 边界），仅作为失败回退分析辅助
+   */
+  checkpoints: ExecutionCheckpoint[];
+
+  // ======================================================================
   // 类型化回调字段（原 metadata 弱类型字段）
   // ======================================================================
 
@@ -197,3 +216,50 @@ export interface WorkflowEngineConfig {
   /** 是否启用调试日志输出，默认 false */
   debug?: boolean;
 }
+
+// ======================================================================
+// Part II Task 19：anchorInnerLoop 4 步重构
+// ======================================================================
+
+/**
+ * anchorInnerLoop 步骤名联合类型（Part II Task 19）
+ *
+ * 重构后流程（4 步）：
+ * - capture-input     （原 receive-input + 创建/更新 userEntity）
+ * - build-and-call    （原 build-prompt + check-compact + call-api 合并）
+ * - execute-tools     （保持不变）
+ * - emit-and-stance   （原 emit-response + 立场转换 合并）
+ */
+export type AnchorInnerLoopStepName =
+  | 'capture-input'
+  | 'build-and-call'
+  | 'execute-tools'
+  | 'emit-and-stance';
+
+/**
+ * 4 步流程的完整列表（供 anchorInnerLoop 引用）
+ */
+export const ANCHOR_INNER_LOOP_STEPS: readonly AnchorInnerLoopStepName[] = [
+  'capture-input',
+  'build-and-call',
+  'execute-tools',
+  'emit-and-stance',
+] as const;
+
+/**
+ * 旧 6 步名到新 4 步名的兼容映射（避免破坏现有测试 / Dashboard）
+ * - receive-input   → capture-input
+ * - build-prompt    → build-and-call
+ * - check-compact   → build-and-call
+ * - call-api        → build-and-call
+ * - execute-tools   → execute-tools
+ * - emit-response   → emit-and-stance
+ */
+export const LEGACY_STEP_NAME_MAP: Record<string, AnchorInnerLoopStepName> = {
+  'receive-input': 'capture-input',
+  'build-prompt': 'build-and-call',
+  'check-compact': 'build-and-call',
+  'call-api': 'build-and-call',
+  'execute-tools': 'execute-tools',
+  'emit-response': 'emit-and-stance',
+};

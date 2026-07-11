@@ -254,4 +254,92 @@ describe('RoutePlanner', () => {
     expect(result.direct).toBe(true);
     expect(result.matchedTools[0].name).toBe('docx_to_xml');
   });
+
+  // === Part II Task 16: shouldStopRecursion 5 种终止条件 ===
+
+  it('shouldStopRecursion: route_direct stops when matching tool exists', () => {
+    const tools: ToolDescription[] = [
+      { name: 'direct_tool', description: 'Direct transformation', produces: ['document'], consumes: ['file'] },
+    ];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'file' })];
+    const goal = [createEntity({ id: 'g', type: 'document' })];
+    const r = planner.shouldStopRecursion(
+      start, goal, [{ id: 'm', type: 'intermediate_data' } as DataEntity],
+      { empty: false, entities: [] }, 0,
+    );
+    expect(r.stop).toBe(true);
+    expect(r.reason).toBe('route_direct');
+  });
+
+  it('shouldStopRecursion: llm_empty stops when LLM returns no candidates', () => {
+    const tools: ToolDescription[] = [];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'user_input' })];
+    const goal = [createEntity({ id: 'g', type: 'file' })];
+    const r = planner.shouldStopRecursion(
+      start, goal, [], { empty: true, entities: [] }, 0,
+    );
+    expect(r.stop).toBe(true);
+    expect(r.reason).toBe('llm_empty');
+  });
+
+  it('shouldStopRecursion: low_importance stops when all candidates share types with start/goal', () => {
+    const tools: ToolDescription[] = [];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'user_input' })];
+    const goal = [createEntity({ id: 'g', type: 'final_output' })];
+    // 所有候选类型都与 start/goal 重复（无新信息）
+    const candidates = [
+      createEntity({ id: 'm1', type: 'user_input' }),
+      createEntity({ id: 'm2', type: 'final_output' }),
+    ];
+    const r = planner.shouldStopRecursion(
+      start, goal, candidates, { empty: false, entities: candidates }, 0,
+    );
+    expect(r.stop).toBe(true);
+    expect(r.reason).toBe('low_importance');
+  });
+
+  it('shouldStopRecursion: duplicate_types stops when any candidate shares type with start/goal', () => {
+    const tools: ToolDescription[] = [];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'user_input' })];
+    const goal = [createEntity({ id: 'g', type: 'final_output' })];
+    // 候选中有一个重复类型、一个新类型
+    const candidates = [
+      createEntity({ id: 'm1', type: 'user_input' }),
+      createEntity({ id: 'm2', type: 'tool_result' }),
+    ];
+    const r = planner.shouldStopRecursion(
+      start, goal, candidates, { empty: false, entities: candidates }, 0,
+    );
+    expect(r.stop).toBe(true);
+    expect(r.reason).toBe('duplicate_types');
+  });
+
+  it('shouldStopRecursion: max_depth_reached stops at maxDepth', () => {
+    const tools: ToolDescription[] = [];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'user_input' })];
+    const goal = [createEntity({ id: 'g', type: 'final_output' })];
+    const candidates = [createEntity({ id: 'm', type: 'tool_result' })];
+    const r = planner.shouldStopRecursion(
+      start, goal, candidates, { empty: false, entities: candidates }, 3, 3,
+    );
+    expect(r.stop).toBe(true);
+    expect(r.reason).toBe('max_depth_reached');
+  });
+
+  it('shouldStopRecursion: returns stop=false when all conditions allow continuation', () => {
+    const tools: ToolDescription[] = [];
+    const planner = new RoutePlanner(createToolRegistry(tools));
+    const start = [createEntity({ id: 's', type: 'user_input' })];
+    const goal = [createEntity({ id: 'g', type: 'final_output' })];
+    const candidates = [createEntity({ id: 'm', type: 'tool_result' })];
+    const r = planner.shouldStopRecursion(
+      start, goal, candidates, { empty: false, entities: candidates }, 0, 3,
+    );
+    expect(r.stop).toBe(false);
+  });
 });

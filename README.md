@@ -180,12 +180,10 @@ sharon/
 │   │   ├── anchor-inner-loop.ts       # 单锚点内部循环
 │   │   └── transition-action.ts       # Transition.action 工厂
 │   ├── steps/                         # 工作流步骤
-│   │   ├── receive-input.ts
-│   │   ├── build-prompt.ts
-│   │   ├── call-api.ts
+│   │   ├── capture-input.ts           # 4 步重构：合并 receive-input
+│   │   ├── build-and-call.ts          # 4 步重构：合并 build-prompt + check-compact + call-api
 │   │   ├── execute-tools.ts
-│   │   ├── emit-response.ts
-│   │   └── check-compact.ts
+│   │   └── emit-and-stance.ts         # 4 步重构：合并 emit-response + 立场转换
 │   ├── types.ts
 │   └── index.ts
 ├── workspace/                         # 工作目录 (任务执行区, .gitignore)

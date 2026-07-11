@@ -21,6 +21,7 @@ import type {
   VerifierResult,
   DataEntity,
 } from '../anchor/types.js';
+import { getRequiredState } from '../anchor/types.js';
 import type { LlmModule } from './llm-module.js';
 import { existsSync, statSync, openSync, readSync, closeSync, readdirSync, renameSync, mkdirSync } from 'node:fs';
 import { join, extname, basename, dirname } from 'node:path';
@@ -414,6 +415,38 @@ Respond with ONLY a JSON object: {"valid": true} or {"valid": false, "reason": "
           }
         } catch {
           // LLM 验证失败时不阻断流程
+        }
+        return { valid: true };
+      },
+    });
+
+    // 7. state_match：验证当前 EntityRepository 状态满足 Anchor.requiredState（Part I Task 6）
+    //    区别于 output_exists：output_exists 只检查 output 实体存在
+    //    state_match 检查所有 requiredState 中必须存在的实体类型（mustExist=true）
+    this.register({
+      name: 'state_match',
+      description: '验证当前实体仓库状态满足锚点的 requiredState（mustExist 约束）',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        // 获取锚点需求
+        const anchor = ctx.anchor;
+        if (!anchor) {
+          return { valid: true }; // 无锚点需求时跳过
+        }
+        const required = getRequiredState(anchor);
+        if (!required || required.length === 0) {
+          return { valid: true }; // 无需求时跳过
+        }
+        // 检查仓库中所有实体
+        const all = ctx.getInputEntities().concat(ctx.getIntermediateEntities());
+        for (const req of required) {
+          if (!req.mustExist) continue;
+          const found = all.find((e) => e.type === req.type);
+          if (!found) {
+            return {
+              valid: false,
+              reason: `缺少必填实体类型: ${req.type}（${req.description}）`,
+            };
+          }
         }
         return { valid: true };
       },

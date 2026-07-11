@@ -2,12 +2,45 @@
  * 步骤：解析并执行工具调用
  * 处理结构化的工具调用、文本格式的函数调用和 Skill 调用
  * 将执行结果加入会话
+ *
+ * Part II Task 13：每轮工具调用结束时创建 ExecutionCheckpoint
+ * - 路径内检查点（轻量级）≠ 新锚点（理念 18 边界）
+ * - 仅记录 intermediateIds + contextHash，辅助失败回退分析
  */
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { ToolModule, SkillModule, SessionModule } from '../../src/core/module-registry.js';
 import type { ToolRegistrarModule, ToolRegistrationRequest } from '../../src/core/modules/tool-registrar-module.js';
 import { createToolResultMessage } from '../../src/core/session-manager.js';
 import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
+import { randomUUID, createHash } from 'node:crypto';
+
+/**
+ * 计算 anchorContext 的简化 hash（Part II Task 13）
+ * 基于 intermediate 实体的 id+type+summary 生成 SHA-256
+ */
+function hashContext(ctx: WorkflowContext): string {
+  const intermediates = ctx.anchorContext?.getIntermediateEntities() || [];
+  const content = intermediates
+    .map((e) => `${e.id}|${e.type}|${e.summary}`)
+    .join(';');
+  return createHash('sha256').update(content).digest('hex').slice(0, 16);
+}
+
+/**
+ * Part II Task 13：创建 ExecutionCheckpoint（路径内检查点）
+ * 推入 ctx.checkpoints，**不**进入 EFSM 状态流转
+ */
+function createCheckpoint(ctx: WorkflowContext): void {
+  if (!ctx.anchorContext) return;
+  ctx.checkpoints.push({
+    id: `cp_${randomUUID().slice(0, 8)}`,
+    stepName: 'execute-tools',
+    roundIndex: ctx.roundCount,
+    intermediateIds: ctx.anchorContext.getIntermediateEntities().map((e) => e.id),
+    contextHash: hashContext(ctx),
+    timestamp: Date.now(),
+  });
+}
 
 /**
  * P2 修复（理念 4 工具自创）：处理 LLM 主动调用 request_register_tool 的自创意图。
@@ -323,11 +356,33 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
       incrementToolCallCount(ctx, tc.function.name);
 
+      // Part II Task 12：执行轨迹 - 工具调用开始
+      const toolStartTs = Date.now();
+      ctx.executionLog.push({
+        step: 'execute-tools',
+        toolName: tc.function.name,
+        timestamp: toolStartTs,
+        input: args,
+        roundIndex: ctx.roundCount,
+      });
+
       onToolCallStart?.(tc.function.name, args);
       const result = await toolManager.execute(tc.function.name, args, execOptions);
       const resultStr = result.success
         ? JSON.stringify(result.data)
         : JSON.stringify({ error: result.error, retryable: result.retryable });
+
+      // Part II Task 12：执行轨迹 - 工具调用结束
+      const toolEndTs = Date.now();
+      ctx.executionLog.push({
+        step: 'execute-tools',
+        toolName: tc.function.name,
+        timestamp: toolEndTs,
+        input: args,
+        output: result.success ? 'success' : `error: ${result.error || 'unknown'}`,
+        durationMs: toolEndTs - toolStartTs,
+        roundIndex: ctx.roundCount,
+      });
 
       // 记录到历史（用于后续去重）
       recordToolCall(ctx, tc.function.name, args, resultStr);
@@ -545,6 +600,12 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
     return { action: 'continue' };
   }
 
+  // Part II Task 13：每轮工具调用结束 → 创建 ExecutionCheckpoint
+  // 路径内检查点（轻量级）≠ 新锚点（理念 18 边界）
+  if (ctx.hasToolCalls) {
+    createCheckpoint(ctx);
+  }
+
   // 轮次限制：每执行一轮工具调用，roundCount++；达到 maxRounds 时强制跳出工具循环
   // 让 LLM 进入下一轮前必须给出最终文本响应（由 call-api 阶段的下一次 LLM 调用处理）。
   // 这是防止模型陷入"工具调用 → 工具调用"死循环的关键护栏。
@@ -572,7 +633,8 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
       }
       return { action: 'continue' };
     }
-    return { action: 'loop', targetStep: 'build-prompt' };
+    // Part II Task 19：loop target 从 'build-prompt' 改为 'build-and-call'（4 步重构后）
+    return { action: 'loop', targetStep: 'build-and-call' };
   }
 
   return { action: 'continue' };

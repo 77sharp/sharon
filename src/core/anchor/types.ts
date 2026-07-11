@@ -1,4 +1,50 @@
 /**
+ * ════════════════════════════════════════════════════════════════
+ * 【第一原则】（来自设计理念 18）
+ * ════════════════════════════════════════════════════════════════
+ *
+ * 锚点 (Anchor) = 状态记录点
+ *   - 职责：记录"系统此刻处于什么状态"（客观快照）
+ *   - 行为：不执行任何任务，不调用任何工具
+ *   - 数据：entryState (SystemState) — 系统在该状态点的完整快照
+ *
+ * 执行路径 (ExecutionPath / Transition) = 任务执行轨迹
+ *   - 职责：记录"怎么从一头的状态执行到另一头的状态"
+ *   - 行为：承载 LLM 调用、工具执行、context 设计
+ *   - 数据：fromAnchor → toAnchor + action + inputEntity + outputEntity
+ *   - 来源：任务路线规划器（理念 11）的分析结果
+ *   - 约束：不生成新锚点（理念 18 末尾）
+ *
+ * EFSM = 状态点序列 + 执行路径段
+ *   - 状态为骨架（什么时候停下来检查）
+ *   - 执行为肌肉（怎么从 A 状态走到 B 状态）
+ *   - 验证为关卡（理念 15：进入新状态时验证状态是否达到）
+ *
+ * 【执行路径内的检查点 ≠ 新锚点】
+ *   anchorInnerLoop 内部有 receive→build→call→tools→emit→check 6 步
+ *   这些是路径内的步骤（肌肉的收缩），不产生新状态点
+ *   只有路线锚点规划器（理念 12）才能新增锚点
+ *
+ * 【状态 vs 需求 概念对照】
+ *
+ * 【状态 State】—— 客观快照，描述"系统此刻是什么"
+ *   - 类型: SystemState
+ *   - 数据: 实体 + workspace + stance + user
+ *   - 用途: 锚点实际占据的快照、状态验证、状态回退
+ *
+ * 【需求 Requirement】—— 主观约束，描述"要达到这个状态需要什么"
+ *   - 类型: EntityRequirement
+ *   - 数据: type + mustExist + description
+ *   - 用途: 锚点声明的进入条件、规划器生成路径
+ *
+ * 【关系】—— 需求是路径的"目的地描述"，状态是路径上每个节点的"快照"
+ *   - 锚点.requiredState = 需求（"要进入此锚点需要什么"）
+ *   - 锚点进入后 → captureState 获得客观状态
+ *   - 状态验证 = 检查 captureState 与 requiredState 是否一致
+ * ════════════════════════════════════════════════════════════════
+ */
+
+/**
  * 锚点有限状态机：数据实体类型定义
  */
 
@@ -74,6 +120,20 @@ export interface EntityRepository {
   getAll(): DataEntity[];
   /** 用给定实体列表完全替换仓库内容（用于 rollback 恢复，同步落盘） */
   restore(entities: DataEntity[]): void;
+
+  /**
+   * 捕获系统完整状态（实体 + workspace + stance + user）
+   * 【可选】默认实现可返回简化 SystemState（仅 entities 字段）
+   * 完整实现需配合 WorkspaceSyncModule（Task 5）
+   * @since Part I Task 4
+   */
+  captureState?(): SystemState;
+  /**
+   * 恢复系统完整状态
+   * 【可选】默认实现可仅恢复 entities（与 restore 等价）
+   * @since Part I Task 4
+   */
+  restoreState?(state: SystemState): void;
 }
 
 /** 实体需求 */
@@ -102,10 +162,34 @@ export interface Anchor {
   id: string;
   /** 人类可读的名称 */
   name: string;
-  /** 进入该锚点时必须存在的数据实体（情景状态要求） */
+  /**
+   * 进入该锚点时必须存在的数据实体（情景状态需求）
+   *
+   * 【概念区分】
+   * - 这表达的是"需求"（主观约束），描述"要达到这个状态需要什么"
+   * - 区别于"状态"（客观快照），后者是进入后 captureState 得到的 SystemState
+   * - 关系：requiredState = 需求；entryState = 状态
+   *
+   * 【语义化别名】
+   * - 推荐使用 `getRequiredState(anchor)` 工厂函数获取该字段
+   * - 这是 inputEntities 的语义化命名，强调"要达到此状态的需求"
+   */
   inputEntities: EntityRequirement[];
   /** 进入该锚点的守护条件 */
   guard?: GuardCondition;
+}
+
+/**
+ * 获取锚点的"需求状态"（语义化访问）
+ *
+ * 这是 Anchor.inputEntities 的语义化命名，强调"要达到此锚点状态的需求"，
+ * 区别于"已捕获的实际状态"（SystemState）。
+ *
+ * @param anchor 锚点实例
+ * @returns 该锚点对实体类型的需求数组
+ */
+export function getRequiredState(anchor: Anchor): EntityRequirement[] {
+  return anchor.inputEntities;
 }
 
 /** 锚点上下文 */
@@ -189,6 +273,16 @@ export interface Transition {
 }
 
 /**
+ * 执行路径段（ExecutionPath）
+ * 理念 18 强调：路径承载执行任务，不是锚点之间的连接线
+ * 这是 Transition 的语义化别名，便于在代码中传达"这是执行轨迹"的含义
+ */
+export type ExecutionPath = Transition;
+
+/** 路径段集合（EFSM 的"肌肉"部分） */
+export type ExecutionPathSet = ExecutionPath[];
+
+/**
  * 验证结果（理念 15：状态验证）
  */
 export interface VerifierResult {
@@ -252,4 +346,94 @@ export interface Snapshot {
   error?: string;
   /** 创建时间 */
   createdAt: number;
+}
+
+/**
+ * ════════════════════════════════════════════════════════════════
+ * 【完整系统状态】（SystemState）
+ * 区别于 Snapshot：Snapshot 是简化版（仅含 entities + 锚点结果）
+ * SystemState 是完整版（实体 + workspace + stance + user）
+ * 后续可统一为 SystemState，但需保持向后兼容
+ * ════════════════════════════════════════════════════════════════
+ */
+
+/** 文件信息（用于 workspace 快照） */
+export interface FileInfo {
+  /** 修改时间（毫秒） */
+  mtime: number;
+  /** 文件大小（字节） */
+  size: number;
+  /** 内容哈希（SHA-256，截断） */
+  contentHash: string;
+}
+
+/** 工作目录快照 */
+export interface WorkspaceSnapshot {
+  /** 工作目录路径 */
+  workspaceDir: string;
+  /** 文件清单：path → FileInfo */
+  files: Map<string, FileInfo>;
+  /** 快照时间 */
+  capturedAt: number;
+}
+
+/** 完整系统状态（实体 + workspace + stance + user） */
+export interface SystemState {
+  /** 状态 ID（唯一） */
+  stateId: string;
+  /** 捕获时间（毫秒） */
+  capturedAt: number;
+  /** 实体快照（不包含 mustExist 约束，纯数据） */
+  entities: DataEntity[];
+  /** workspace 目录快照 */
+  workspace: WorkspaceSnapshot;
+  /** system_stance 实体（理念 10） */
+  stance: DataEntity;
+  /** user_entity（理念 10） */
+  user: DataEntity;
+}
+
+/**
+ * 执行轨迹条目（路径执行的结构化记录）
+ * 来自设计 Part II（问题 2：执行路径的"记录"职责缺失）
+ */
+export interface ExecutionLogEntry {
+  /** 步骤名（capture-input / build-and-call / execute-tools / emit-and-stance） */
+  step: string;
+  /** 工具调用名（仅 execute-tools 步骤有） */
+  toolName?: string;
+  /** 时间戳 */
+  timestamp: number;
+  /** 步骤输入摘要 */
+  input?: unknown;
+  /** 步骤输出摘要 */
+  output?: unknown;
+  /** 步骤执行耗时（ms） */
+  durationMs?: number;
+  /** 工具调用轮次（仅 execute-tools 步骤有） */
+  roundIndex?: number;
+}
+
+/**
+ * 路径内检查点（轻量级 ≠ 新锚点）
+ * 来自设计 Part II（问题 10：执行路径检查点机制缺失）
+ *
+ * 【关键边界】
+ * - ExecutionCheckpoint 是路径内的执行记录，**不是**新锚点
+ * - 不进入 EFSM 状态流转
+ * - 失败时辅助回退分析
+ */
+export interface ExecutionCheckpoint {
+  /** 检查点 ID */
+  id: string;
+  /** 触发检查点的步骤名 */
+  stepName: string;
+  /** 工具调用轮次（仅 execute-tools 步骤有） */
+  roundIndex?: number;
+  /** 检查点时的 intermediate 实体 ID 列表 */
+  intermediateIds: string[];
+  /** 检查点时的 anchorContext 状态哈希 */
+  contextHash: string;
+  /** 时间戳 */
+  timestamp: number;
 }

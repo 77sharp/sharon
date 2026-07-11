@@ -250,6 +250,18 @@ export interface AgentConfig {
   toolMaxRetries?: number;
   contextWindowSize?: number;
   compactionEnabled?: boolean;
+  /**
+   * 是否启用状态快照（Part I Task 7）
+   * - 默认 false（保持向后兼容）
+   * - true 时 WorkflowEngine 维护 stateStack，失败时完整回退
+   * @since Part I Task 7
+   */
+  enableStateSnapshot?: boolean;
+  /**
+   * 状态栈深度限制（默认 32）
+   * @since Part I Task 7
+   */
+  maxStateStackDepth?: number;
 }
 
 /**

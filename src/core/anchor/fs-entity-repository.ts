@@ -15,7 +15,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { DataEntity, DataEntityType, EntityRepository } from './types.js';
+import type {
+  DataEntity,
+  DataEntityType,
+  EntityRepository,
+  SystemState,
+  WorkspaceSnapshot,
+} from './types.js';
 
 /** 实体仓库持久化根目录 */
 export const ENTITIES_ROOT = '.sharon/entities';
@@ -236,6 +242,67 @@ export class FsEntityRepository implements EntityRepository {
         });
       }
     }
+  }
+
+  /**
+   * 捕获系统状态（Part I Task 4）
+   *
+   * 简化实现：只捕获实体，workspace 快照留空
+   * workspace 快照需要 WorkspaceSyncModule 配合（Task 5）
+   *
+   * @returns SystemState 完整状态
+   */
+  captureState(): SystemState {
+    const all = this.getAll();
+    const stance =
+      all.find((e) => e.type === 'system_stance') ??
+      this.createEmptyEntity('system_stance', '');
+    const user =
+      all.find((e) => e.type === 'user_input') ??
+      all.find((e) => e.type === 'user_profile') ??
+      this.createEmptyEntity('user_input', '');
+
+    const emptyWorkspace: WorkspaceSnapshot = {
+      workspaceDir: '',
+      files: new Map(),
+      capturedAt: Date.now(),
+    };
+
+    return {
+      stateId: `state_${randomUUID().slice(0, 8)}`,
+      capturedAt: Date.now(),
+      entities: all,
+      workspace: emptyWorkspace,
+      stance,
+      user,
+    };
+  }
+
+  /**
+   * 恢复系统状态（Part I Task 4）
+   *
+   * 简化实现：仅恢复实体（与 restore 等价）
+   * 完整实现需配合 WorkspaceSyncModule 恢复 workspace（Task 5）
+   *
+   * @param state 要恢复的状态
+   */
+  restoreState(state: SystemState): void {
+    this.restore(state.entities);
+  }
+
+  /** 创建空实体（占位用） */
+  private createEmptyEntity(type: DataEntityType, content: string): DataEntity {
+    return {
+      id: `empty_${type}_${randomUUID().slice(0, 8)}`,
+      type,
+      content,
+      summary: '',
+      verified: false,
+      provenance: { anchorId: 'system' },
+      dependencies: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
   }
 
   // === 扩展方法 ===

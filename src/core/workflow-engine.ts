@@ -41,7 +41,7 @@ import {
   type ToolRegistryLike,
 } from './anchor/anchor-planner.js';
 import { AnchorContextImpl } from './anchor/anchor-context.js';
-import type { Anchor, AnchorContext, DataEntity, EntityRepository, EntityRequirement, Snapshot, Transition } from './anchor/types.js';
+import type { Anchor, AnchorContext, DataEntity, EntityRepository, EntityRequirement, Snapshot, SystemState, Transition } from './anchor/types.js';
 import { LlmModule } from './modules/llm-module.js';
 import { EntityModule } from './modules/entity-module.js';
 import { ContextBuilderModule } from './modules/context-builder-module.js';
@@ -80,8 +80,25 @@ export class WorkflowEngine {
   /**
    * 上一轮 final_output（理念 1：结果锚点作为下一任务的起始锚点）
    * 跨 runAnchorChain 调用复用，实现状态持续流转
+   *
+   * 【Part II Task 14】兼容别名：保持原有 API 不变，内部从 lastSystemState 中查找
+   * 旧代码可继续通过 lastFinalOutput 访问，新代码推荐用 lastSystemState
    */
   private lastFinalOutput: DataEntity | undefined;
+
+  /**
+   * 上一轮 SystemState（Part II Task 14）
+   * 跨任务衔接的完整系统状态：entities + workspace + stance + user
+   * 替代单一 lastFinalOutput，提供更丰富的状态恢复能力
+   */
+  private lastSystemState: SystemState | undefined;
+
+  /**
+   * 状态栈（Part I Task 7）
+   * 仅在 enableStateSnapshot=true 时维护
+   * 锚点完成时 pushState，失败时 popState 完整恢复
+   */
+  private stateStack: SystemState[] = [];
 
   /**
    * 创建工作流引擎
@@ -223,6 +240,13 @@ export class WorkflowEngine {
     } catch {
       // 服务器不可达时保留默认模型
     }
+
+    // Part II Task 14：加载 lastSystemState（跨任务状态衔接）
+    try {
+      await this.restoreLastSystemState();
+    } catch {
+      // 状态恢复失败不影响主流程
+    }
   }
 
   // ======================================================================
@@ -322,6 +346,173 @@ export class WorkflowEngine {
     if (!api) return [];
     const response = await api.getClient().getModels();
     return response.data.map((m) => ({ id: m.id, ownedBy: m.ownedBy }));
+  }
+
+  // ====== Part I Task 7: 状态栈管理 ======
+
+  /**
+   * 状态入栈：捕获当前系统状态推入栈
+   * 仅在 enableStateSnapshot=true 时生效
+   * @param repository 实体仓库
+   * @returns 是否入栈成功
+   */
+  pushState(repository: EntityRepository): boolean {
+    if (!this.config.enableStateSnapshot) return false;
+    if (!repository.captureState) return false;
+
+    const state = repository.captureState();
+    this.stateStack.push(state);
+
+    // 深度超限：移除栈底最老状态
+    const maxDepth = this.config.maxStateStackDepth ?? 32;
+    if (this.stateStack.length > maxDepth) {
+      this.stateStack.shift();
+    }
+    return true;
+  }
+
+  // ====== Part II Task 14: lastSystemState 跨任务衔接 ======
+
+  /**
+   * 跨任务衔接的 lastSystemState（替代单一的 lastFinalOutput）
+   * 完整系统状态：entities + workspace + stance + user
+   */
+  setLastSystemState(state: SystemState | undefined): void {
+    this.lastSystemState = state;
+    // 兼容：从 SystemState 中提取 final_output 作为 lastFinalOutput 别名
+    if (state) {
+      const finalOutput = state.entities.find((e) => e.type === 'final_output');
+      this.lastFinalOutput = finalOutput;
+    } else {
+      this.lastFinalOutput = undefined;
+    }
+  }
+
+  /**
+   * 获取 lastSystemState
+   */
+  getLastSystemState(): SystemState | undefined {
+    return this.lastSystemState;
+  }
+
+  /**
+   * 持久化 SystemState 到 <workspaceDir>/.sharon/state/last_state.json
+   * Part II Task 14：实现跨任务状态持续
+   */
+  private async persistSystemState(state: SystemState | undefined): Promise<void> {
+    if (!state) return;
+    const workspaceDir = this.config.workspaceDir;
+    if (!workspaceDir) return;
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const stateDir = path.join(workspaceDir, '.sharon', 'state');
+    const stateFile = path.join(stateDir, 'last_state.json');
+    try {
+      await fs.mkdir(stateDir, { recursive: true });
+      // workspace.files 是 Map<path, FileInfo>，需要序列化为对象
+      const workspaceObj = {
+        ...state.workspace,
+        files: Object.fromEntries(state.workspace.files),
+      };
+      await fs.writeFile(
+        stateFile,
+        JSON.stringify(
+          {
+            stateId: state.stateId,
+            capturedAt: state.capturedAt,
+            entities: state.entities,
+            workspace: workspaceObj,
+            stance: state.stance,
+            user: state.user,
+          },
+          null,
+          2,
+        ),
+        'utf-8',
+      );
+    } catch {
+      // 持久化失败不影响主流程
+    }
+  }
+
+  /**
+   * 从 <workspaceDir>/.sharon/state/last_state.json 加载 SystemState
+   * Part II Task 14：任务启动时恢复跨任务状态
+   */
+  private async loadLastSystemState(): Promise<SystemState | undefined> {
+    const workspaceDir = this.config.workspaceDir;
+    if (!workspaceDir) return undefined;
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const stateFile = path.join(workspaceDir, '.sharon', 'state', 'last_state.json');
+    try {
+      const raw = await fs.readFile(stateFile, 'utf-8');
+      const data = JSON.parse(raw) as {
+        stateId: string;
+        capturedAt: number;
+        entities: SystemState['entities'];
+        workspace: Omit<SystemState['workspace'], 'files'> & { files: Record<string, SystemState['workspace']['files'] extends Map<string, infer V> ? V : never> };
+        stance: SystemState['stance'];
+        user: SystemState['user'];
+      };
+      const workspace: SystemState['workspace'] = {
+        workspaceDir: data.workspace.workspaceDir,
+        files: new Map(Object.entries(data.workspace.files)),
+        capturedAt: data.workspace.capturedAt,
+      };
+      return {
+        stateId: data.stateId,
+        capturedAt: data.capturedAt,
+        entities: data.entities,
+        workspace,
+        stance: data.stance,
+        user: data.user,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 公开的"加载并应用 lastSystemState"方法
+   * 在 WorkflowEngine.initialize 末尾调用
+   */
+  async restoreLastSystemState(): Promise<boolean> {
+    const state = await this.loadLastSystemState();
+    if (!state) return false;
+    this.setLastSystemState(state);
+    return true;
+  }
+
+  /**
+   * 状态出栈：恢复栈顶状态
+   * 仅在 enableStateSnapshot=true 时生效
+   * @param repository 实体仓库
+   * @returns 是否出栈成功
+   */
+  popState(repository: EntityRepository): boolean {
+    if (!this.config.enableStateSnapshot) return false;
+    if (this.stateStack.length === 0) return false;
+    if (!repository.restoreState) return false;
+
+    const state = this.stateStack.pop()!;
+    repository.restoreState(state);
+    return true;
+  }
+
+  /**
+   * 获取状态栈（只读副本）
+   * @returns stateStack 副本
+   */
+  getStateStack(): SystemState[] {
+    return [...this.stateStack];
+  }
+
+  /**
+   * 清空状态栈
+   */
+  clearStateStack(): void {
+    this.stateStack = [];
   }
 
   async switchModel(modelName: string): Promise<void> {
@@ -443,6 +634,9 @@ export class WorkflowEngine {
       toolMaxRetries: this.config.toolMaxRetries,
       memoryEnabled: this.config.memoryEnabled,
       language: this.config.systemPrompt?.includes('Chinese') ? 'zh' : undefined,
+      // Part II Task 11：执行轨迹 + 检查点（4 步流程填充）
+      executionLog: [],
+      checkpoints: [],
       // 扩展元数据（核心字段已类型化）
       metadata: {},
     };
@@ -531,22 +725,6 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         }
         return null;
       },
-    };
-  }
-
-  /**
-   * 创建 fallback draft_output 实体
-   */
-  private createFallbackDraftOutput(lastOutput: DataEntity | undefined, anchorId: string): DataEntity {
-    return {
-      id: `draft_output_${randomUUID().slice(0, 8)}`,
-      type: 'draft_output',
-      content: lastOutput?.content ?? '',
-      provenance: { anchorId, llm: true },
-      verified: false,
-      dependencies: lastOutput ? [lastOutput.id] : [],
-      createdAt: Date.now(),
-      summary: 'Draft output fallback',
     };
   }
 
@@ -924,6 +1102,10 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       activeAnchorId: anchorId,
                     });
                   },
+                  // Part I Task 8：状态快照配置
+                  enableStateSnapshot: this.config.enableStateSnapshot,
+                  stateStack: this.stateStack,
+                  popStateFn: (repo: EntityRepository) => this.popState(repo),
                 });
                 lastOutput = driveResult.lastOutput;
                 goalReached = driveResult.goalReached;
@@ -962,6 +1144,10 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         snapshots.push(snapshot);
         if (snapshotModule) {
           await snapshotModule.capture(startAnchor.id, repository.getAll()).catch(() => {});
+        }
+        // Part I Task 7：状态栈维护（单锚点路径）
+        if (this.config.enableStateSnapshot) {
+          this.pushState(repository);
         }
         lastOutput = output;
         goalReached = await Promise.resolve(efsm.goal.evaluate(repository.getAll()));
@@ -1012,7 +1198,20 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
           // 系统对于一次任务的结果情景状态锚点，是下一个任务的开始的情景状态锚点
           // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
-          if (this.lastFinalOutput && transition?.from === efsm.start) {
+          // Part II Task 14：优先从 lastSystemState 注入（user + stance + final_output）
+          if (this.lastSystemState && transition?.from === efsm.start) {
+            // 注入 final_output 作为 input（如有）
+            const finalOutput = this.lastSystemState.entities.find((e) => e.type === 'final_output');
+            if (finalOutput) actx.inputs.push(finalOutput);
+            // 同步 user/stance 实体到上下文（与上一轮一致）
+            if (this.lastSystemState.user?.id) {
+              actx.userEntity = this.lastSystemState.user;
+            }
+            if (this.lastSystemState.stance?.id) {
+              actx.systemStanceEntity = this.lastSystemState.stance;
+            }
+          } else if (this.lastFinalOutput && transition?.from === efsm.start) {
+            // 兼容：旧版仅 lastFinalOutput 时回退
             actx.inputs.push(this.lastFinalOutput);
           }
           return actx;
@@ -1030,6 +1229,11 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           snapshots.push(snapshot);
           if (snapshotModule) {
             await snapshotModule.capture(anchorId, entities).catch(() => {});
+          }
+          // Part I Task 7：状态栈维护（enableStateSnapshot=true 时）
+          // 完整捕获 entities + workspace + stance + user，失败时完整回退
+          if (this.config.enableStateSnapshot) {
+            this.pushState(repository);
           }
           // 发射实体更新事件（Dashboard 可视化）
           for (const e of entities) {
@@ -1082,6 +1286,10 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             activeAnchorId: anchorId,
           });
         },
+        // Part I Task 8：状态快照配置
+        enableStateSnapshot: this.config.enableStateSnapshot,
+        stateStack: this.stateStack,
+        popStateFn: (repo: EntityRepository) => this.popState(repo),
       });
       lastOutput = driveResult.lastOutput;
       goalReached = driveResult.goalReached;
@@ -1091,37 +1299,34 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       // goal 未达成但无异常：P6 将在此触发 replan；P3 沿用 fallback 继续产出
     }
 
-    const draftOutput =
-      lastOutput && lastOutput.type === 'draft_output'
-        ? lastOutput
-        : this.createFallbackDraftOutput(
-            lastOutput,
-            efsm.anchors[efsm.anchors.length - 1]?.id || 'unknown',
-          );
-
-    if (draftOutput !== lastOutput) {
-      repository.add(draftOutput);
-      this.emitEntityUpdate(draftOutput);
+    // 【Part II Task 19】emit-and-stance 步骤内部已通过 StanceModule 完成 draft_output → final_output
+    // 因此 lastOutput 现在已经是 final_output 类型，不再重复调用 stance 转换
+    const finalOutput = lastOutput;
+    if (!finalOutput) {
+      // 极端情况：driveEFSM 返回 lastOutput 为空（不应发生，但作为安全兜底）
+      throw new Error('No output produced by EFSM');
     }
-
-    // stance 转换（理念 7：通过 StanceModule，LLM 流式上下文点；诚实 llm 标记）
-    const stanceModule = this.getModule<StanceModule>('stance');
-    if (!stanceModule) {
-      throw new Error('StanceModule not available (StanceTransformer fallback removed in P7)');
-    }
-    const finalOutput = await stanceModule.apply(draftOutput, systemStance);
-    repository.add(finalOutput);
-    this.emitEntityUpdate(finalOutput);
 
     // 任务级增量同步：把任务过程中产出/修改的工作目录文件回写为实体（理念 2）
     if (workspaceSync) {
       await workspaceSync.incrementalSync().catch(() => {});
     }
 
-    // 理念 1：记录本轮 final_output 作为下一任务起点
+    // 理念 1：记录本轮 final_output 作为下一任务起点（Part II Task 14：lastSystemState 已包含）
     this.lastFinalOutput = finalOutput;
 
-    // 6 步流程步骤 6 + 总结
+    // Part II Task 14：捕获并持久化 lastSystemState（完整系统状态：entities + workspace + stance + user）
+    if (repository.captureState) {
+      try {
+        const systemState = repository.captureState();
+        this.setLastSystemState(systemState);
+        await this.persistSystemState(systemState);
+      } catch {
+        // 状态持久化失败不影响主流程
+      }
+    }
+
+    // 完成度展示
     showConcept(1, 'done', [
       `本轮 final_output: ${finalOutput.type} (id=${finalOutput.id})`,
       '→ 将作为下一任务的起始锚点输入（跨任务衔接）',
@@ -1129,7 +1334,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     showStep(5, 'done', [
       `✓ EFSM 流转完成: ${efsm.anchors.length} 个锚点全部到达`,
       `✓ goal 达成: ${goalReached}`,
-      `✓ draft_output → final_output stance 转换完成`,
+      `✓ stance 转换已由 emit-and-stance 步骤完成（4 步重构）`,
     ]);
     showStep(6, 'done', [
       '✓ LlmModule / ContextBuilderModule / AnchorContextImpl 等通用模块协同工作',
