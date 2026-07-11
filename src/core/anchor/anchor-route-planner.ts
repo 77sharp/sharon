@@ -94,6 +94,13 @@ export class AnchorRoutePlanner {
       return null;
     }
 
+    // Part II Task 17 治本：构造 taskContext，让 scorer 评估"与任务的相关性"
+    // startTypes/goalTypes 用单个 type 即可（findMiddleAnchor 一次只处理 start→goal）
+    const taskContext = {
+      startTypes: new Set<DataEntityType>([start.type]),
+      goalTypes: new Set<DataEntityType>([goal.type]),
+    };
+
     // 3. 对每个候选实体评分，选择分数最高且超过阈值的
     let bestEntity: DataEntity | null = null;
     let bestScore = -1;
@@ -112,7 +119,10 @@ export class AnchorRoutePlanner {
         continue;
       }
 
-      const score = scorer.score(entity, repository);
+      // Part II Task 17 治本：传入 taskContext，让评分反映"与任务目标的相关性"
+      // 命中 start/goal 的中间实体 ×1.5，类型与 start 不同的中间实体 +0.2（变化幅度加成）
+      // 实际效果：让"有真正类型变化的"中间实体评分更高，伪路径候选被压制
+      const score = scorer.score(entity, repository, taskContext);
       if (score > bestScore) {
         bestScore = score;
         bestEntity = entity;

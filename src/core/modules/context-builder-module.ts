@@ -69,6 +69,17 @@ export interface BuildForAnchorParams {
   model?: string;
   workspaceDir?: string;
   language?: string;
+  /**
+   * EFSM 任务进度（Part II Task 22 治本 D：避免 LLM 在多段路径中迷失方向）
+   * - currentIndex: 当前是第几段（0-based）
+   * - totalCount:   总段数
+   * - originalGoal: 原始任务目标（让 LLM 知道"整体要做什么"）
+   */
+  efsmProgress?: {
+    currentIndex: number;
+    totalCount: number;
+    originalGoal?: string;
+  };
 }
 
 /** buildForAnchor 输出 */
@@ -151,18 +162,39 @@ export class ContextBuilderModule implements IModule {
     // 关键原因是没有清晰的"当前段目标"信号。
     const transitionContext = this.buildTransitionContextHeader(transition, anchor);
 
-    const system = baseSystem + transitionContext + guidance + stanceDirective;
+    // Part II Task 22 治本 D：EFSM 任务进度信号
+    // 在多段路径中告诉 LLM 整体进度（当前段/总段/原始目标），
+    // 防止"我已经走到第几了"的认知漂移。
+    // 实测：LLM 在累积上下文过载后会忘记原始任务目标。
+    const progressContext = this.buildEFSMProgressContext(params.efsmProgress);
+
+    const system = baseSystem + transitionContext + progressContext + guidance + stanceDirective;
 
     // 4. 按 importance 排序实体
+    // Part II Task 17 集成：从 transition.inputEntity / outputEntity 构造 taskContext，
+    // 让"当前 anchor 任务"相关的实体评分更高（×1.5），
+    // 无关实体（×0.5）在 token 预算紧张时被优先裁剪。
     const repoLike = {
       findById: (id: string) => entities.find((e) => e.id === id),
     };
-    const scored = this.scorer.scoreAll(entities, repoLike);
+    const taskContext = {
+      startTypes: new Set<DataEntity['type']>(
+        transition.inputEntity ? [transition.inputEntity.type] : [],
+      ),
+      goalTypes: new Set<DataEntity['type']>(
+        transition.outputEntity ? [transition.outputEntity.type] : [],
+      ),
+    };
+    const scored = this.scorer.scoreAll(entities, repoLike, taskContext);
     const sorted = this.scorer.sortByImportance(scored);
 
     // 5. 在 token 预算内组装消息
+    // Part II 治本修复：tokenBudget 仅约束 messages 部分（实体消息累计），
+    // 不应吞掉 system prompt 的固定开销——否则给业务太小（如 budget=30）时，
+    // 哪怕高 importance 的实体也装不下，等于"任务相关评分"形同虚设。
+    // system prompt 的体量由 buildSystemPrompt 自身控制（外部总 token 由调用方约束）。
     const messages: Message[] = [];
-    let used = estimateTokens(system);
+    let used = 0;
     for (const entity of sorted) {
       const msg = entityToMessage(entity);
       if (!msg) continue;
@@ -203,6 +235,40 @@ export class ContextBuilderModule implements IModule {
     return `\n\n# Transition ${anchorLabel}\n` +
       `INPUT: ${inputDesc} | OUTPUT: ${outputDesc} | TOOLS: ${tools} | ROUNDS: ${transition.maxRounds ?? 5}\n` +
       `Focus on THIS input→output. Earlier messages are reference only. Use ONLY the listed tools.`;
+  }
+
+  /**
+   * 构建 EFSM 任务进度上下文（Part II Task 22 治本 D）
+   *
+   * 在多段路径中向 LLM 注入"我现在走到第几段、还剩几段、原始目标是什么"。
+   *
+   * 为什么需要：
+   * 实测 7 段路径时 LLM 会在累积上下文过载后忘记原始任务目标，
+   * 表现为：先返回 final_output、再回头要求重新搜索、再返回 final_output……
+   * 根本原因：模型没有"任务进度锚点"，面对长 session 上下文时上下文漂移。
+   *
+   * 缓解策略：
+   * - 显示"当前段 3/5"
+   * - 提示"原始目标"在 system 顶部持续可见
+   * - 提醒 LLM：单段执行不应跨越到下段（即不要直接产出 final_output，
+   *   应产出当前段 outputEntity.type 要求的实体）
+   */
+  private buildEFSMProgressContext(
+    progress?: { currentIndex: number; totalCount: number; originalGoal?: string },
+  ): string {
+    if (!progress) return '';
+    const { currentIndex, totalCount, originalGoal } = progress;
+    if (totalCount <= 1) return ''; // 单段路径无需进度信号
+
+    // 人类友好：1-based 显示
+    const displayIdx = currentIndex + 1;
+    const originalGoalLine = originalGoal
+      ? `\nORIGINAL TASK: ${originalGoal}\n`
+      : '';
+
+    return `\n\n# Task Progress\n` +
+      `Segment ${displayIdx}/${totalCount}${originalGoalLine}` +
+      `Complete ONLY the current segment's goal. Do NOT jump to the final output unless this is the last segment.`;
   }
 
   /** 将一组实体组装为 API 消息序列（无预算裁剪，供简单场景使用） */

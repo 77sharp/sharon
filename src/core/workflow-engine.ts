@@ -605,6 +605,7 @@ export class WorkflowEngine {
     snapshots: Snapshot[],
     isStreaming: boolean,
     transition?: import('./anchor/types.js').Transition,
+    efsmProgress?: { currentIndex: number; totalCount: number; originalGoal?: string },
   ): WorkflowContext {
     const session = this.getModule<SessionModule>('session');
     const sessionMessages = session?.getManager().getMessages() || [];
@@ -637,6 +638,9 @@ export class WorkflowEngine {
       // Part II Task 11：执行轨迹 + 检查点（4 步流程填充）
       executionLog: [],
       checkpoints: [],
+      // Part II Task 22 治本 D：EFSM 任务进度信号
+      // 让 LLM 在多段路径中始终知道"我在第几段、还剩几段、原始目标是什么"
+      efsmProgress,
       // 扩展元数据（核心字段已类型化）
       metadata: {},
     };
@@ -902,9 +906,22 @@ If the task is simple dialogue needing no special output type, respond with: {"t
 
     // Task 8（理念 14）：为每个 transition 注入真实 action，
     // 将 anchorInnerLoop 6 步执行逻辑封装到 transition.action 中
+    //
+    // Part II Task 22 治本 D：构造 efsmProgress（总段数 + 当前 transition 索引），
+    // 注入每个 transition 对应的 WorkflowContext，让 LLM 始终知道任务进度。
+    // 计算方法：transition 在 efsm.transitions 数组中的索引 = 顺序上的第几段。
+    const transitionsArr = efsm.transitions;
+    const totalTransitions = transitionsArr.length;
     const makeAction = createTransitionActionFactory({
       stepExecutor: this.stepExecutor,
       buildWorkflowContext: (actx, transition) => {
+        // 找到当前 transition 在 EFSM 中的索引（段号）
+        const currentIndex = transitionsArr.findIndex((t) => t === transition);
+        const efsmProgress = {
+          currentIndex: currentIndex >= 0 ? currentIndex : 0,
+          totalCount: totalTransitions,
+          originalGoal: userMessage,
+        };
         const wfCtx = this.buildAnchorWorkflowContext(
           userMessage,
           actx,
@@ -912,6 +929,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           snapshots,
           isStreaming,
           transition,
+          efsmProgress,
         );
         lastWfCtx = wfCtx;
         return wfCtx;

@@ -146,6 +146,26 @@ export interface WorkflowContext {
   checkpoints: ExecutionCheckpoint[];
 
   // ======================================================================
+  // Part II Task 22 治本 D：EFSM 任务进度信号
+  // ======================================================================
+
+  /**
+   * EFSM 任务进度（由 runAnchorChain / driveEFSM 在执行每个 transition 前注入）
+   * - currentIndex: 当前是第几段（0-based）
+   * - totalCount:   总段数
+   * - originalGoal: 原始任务目标（让 LLM 在多段路径中始终记得"整体要做什么"）
+   *
+   * 【治本作用】LLM 在累积上下文过载后会迷失原始任务目标。
+   * 把进度信号注入到 system prompt 头部，使 LLM 持续看到"我在第几段、还剩几段"，
+   * 避免"我是不是已经完成了"等认知漂移。
+   */
+  efsmProgress?: {
+    currentIndex: number;
+    totalCount: number;
+    originalGoal?: string;
+  };
+
+  // ======================================================================
   // 类型化回调字段（原 metadata 弱类型字段）
   // ======================================================================
 

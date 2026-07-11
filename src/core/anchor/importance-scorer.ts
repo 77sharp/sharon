@@ -157,14 +157,23 @@ export class ImportanceScorer {
 
   /**
    * 批量评分 + 回写到 entity.importance
+   *
+   * Part II Task 17 集成点：传 taskContext 可让与当前任务相关的实体
+   * 评分更高（×1.5），无关实体评分更低（×0.5），
+   * 配合 buildForAnchor 在 token 预算内选最有价值的实体。
+   *
    * @returns 评分后的实体列表（带 importance）
    */
   scoreAll(
     entities: DataEntity[],
     repository: { findById: (id: string) => DataEntity | undefined },
+    taskContext?: {
+      startTypes: Set<DataEntityType>;
+      goalTypes: Set<DataEntityType>;
+    },
   ): DataEntity[] {
     return entities.map((e) => {
-      const importance = this.score(e, repository);
+      const importance = this.score(e, repository, taskContext);
       if (e.importance !== importance) {
         return { ...e, importance };
       }

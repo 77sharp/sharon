@@ -120,4 +120,108 @@ describe('ContextBuilderModule.buildForAnchor', () => {
     // system prompt 收到 1 个工具
     expect(system).toContain('1 tools');
   });
+
+  // === Part II Task 17 集成：taskContext 评分影响 token 预算选择 ===
+  it('taskContext: goal-matching entity outranks unrelated entity in tight budget', async () => {
+    const mod = makeModule();
+    // 两个实体在无 taskContext 时 importance 接近，但 taskContext 应把"goal 类型"排前
+    const relatedToGoal = makeEntity('rel', 'document', 'x'.repeat(50), 0.5);  // type=document（goal）
+    const unrelated = makeEntity('unr', 'intermediate_data', 'y'.repeat(50), 0.5);
+    // 重新设置 type 后 makeEntity 才能用对应 type —— 修正：makeEntity 接受 type 参数
+    const anchor = makeAnchor();
+    const transition: Transition = {
+      ...makeTransition(),
+      inputEntity: { type: 'user_input', mustExist: true, description: 'user input' },
+      outputEntity: { type: 'document', mustExist: false, description: 'produce document' },
+    };
+
+    // 小 budget：50 字符 ≈ 13 tokens，budget=14 只够一个实体
+    // 验证 taskContext 排序后 goal 类型（document）排在 unrelated 之前
+    const { messages } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [unrelated, relatedToGoal],  // unrelated 故意排前面
+      tokenBudget: 14, // 只够一个 50 字符实体
+    });
+
+    // 任务相关的 document 应被选中，unrelated 应被裁剪
+    const contents = messages.map((m) => m.content);
+    expect(contents).toContain('x'.repeat(50));
+    expect(contents).not.toContain('y'.repeat(50));
+  });
+
+  it('taskContext: 当 inputEntity type 命中实体时评分提升', async () => {
+    const mod = makeModule();
+    // 当前 transition 的 input=tool_result — 加分 tool_result 实体
+    const toolResult = makeEntity('tr', 'tool_result', 'A'.repeat(40), 0.5);
+    const document = makeEntity('doc', 'document', 'B'.repeat(40), 0.5);
+    const anchor = makeAnchor();
+    const transition: Transition = {
+      ...makeTransition(),
+      inputEntity: { type: 'tool_result', mustExist: true, description: 'input' },
+      outputEntity: { type: 'draft_output', mustExist: false, description: 'output' },
+    };
+
+    // 40 字符 ≈ 10 tokens，budget=12 只够一个
+    const { messages } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [document, toolResult],  // document 故意排前面
+      tokenBudget: 12, // 只够一个
+    });
+
+    // tool_result（命中 input type）应被选中
+    const contents = messages.map((m) => m.content);
+    expect(contents).toContain('A'.repeat(40));
+    expect(contents).not.toContain('B'.repeat(40));
+  });
+
+  // === Part II Task 22 治本 D：EFSM 任务进度信号 ===
+  it('efsmProgress: 多段路径时 system 包含 "Segment X/Y" 进度信号', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const { system } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [],
+      tokenBudget: 1000,
+      efsmProgress: {
+        currentIndex: 2, // 第 3 段（0-based）
+        totalCount: 5,
+        originalGoal: '搜集互联网的资料，生成一个关于丝袜样式的总结',
+      },
+    });
+    expect(system).toContain('# Task Progress');
+    expect(system).toContain('Segment 3/5');
+    expect(system).toContain('ORIGINAL TASK: 搜集互联网的资料，生成一个关于丝袜样式的总结');
+    expect(system).toContain('Do NOT jump to the final output');
+  });
+
+  it('efsmProgress: 单段路径（totalCount=1）不注入进度信号', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const { system } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [],
+      tokenBudget: 1000,
+      efsmProgress: { currentIndex: 0, totalCount: 1 },
+    });
+    expect(system).not.toContain('# Task Progress');
+  });
+
+  it('efsmProgress: 未传 progress 时不注入', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const { system } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [],
+      tokenBudget: 1000,
+    });
+    expect(system).not.toContain('# Task Progress');
+  });
 });

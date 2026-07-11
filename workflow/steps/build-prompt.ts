@@ -59,6 +59,8 @@ export async function buildPrompt(ctx: WorkflowContext): Promise<StepResult> {
     model: ctx.model,
     workspaceDir: ctx.workspaceDir,
     language: ctx.language,
+    // Part II Task 22 治本 D：传递 EFSM 任务进度，让 LLM 知道"我在第几段、还剩几段"
+    efsmProgress: ctx.efsmProgress,
   });
 
   // 附加 memory/skill sections
