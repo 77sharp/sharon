@@ -54,7 +54,7 @@ function createLlmMock(planningResponse: string): LlmModule {
 }
 
 /** 构造一个未初始化的模块并手动注入 LlmModule（绕过 ModuleRegistry） */
-function createModule(llm: LlmModule, tools: { name: string; description: string }[]): AnchorPlannerModule {
+function createModule(llm: LlmModule, tools: { name: string; description: string; kind?: 'tool' | 'intrinsic' }[]): AnchorPlannerModule {
   const mod = new AnchorPlannerModule();
   // 模拟 initialize：注入 llm 与工具注册表
   // 直接调用内部 initialize 不便（需 ModuleContext），这里通过 plan 前置反射注入
@@ -166,5 +166,162 @@ describe('AnchorPlannerModule', () => {
     expect(altSub.anchors.length).toBeGreaterThanOrEqual(1);
     expect(altSub.start).toBe(altSub.anchors[0].id);
     expect(altSub.goal).toBeDefined();
+  });
+
+  // ====================================================================
+  // Part II Task 22 治本 A + B + C：planner 段数预算
+  //   A: maxDepth 从 3 降到 2（理论最坏段数 1+2*2=5，与 maxSegments 对齐）
+  //   B: suggestIntermediateEntities prompt 注入剩余段数（SEGMENT BUDGET）
+  //   C: 段数预估 + 超限直接 fallback（不调 LLM）
+  // ====================================================================
+
+  it('治本 A：maxDepth 降到 2 时，最坏段数被约束到 5 (1+2*2)', async () => {
+    // 模拟 LLM 持续建议拆段（每次都给一个 tool_result 中间锚点）
+    // 在 maxDepth=3 时会撑到 7+ 段；maxDepth=2 时被约束到 5 段。
+    const llm = createLlmMock(
+      '[{"type":"tool_result","description":"intermediate step"}]',
+    );
+    const mod = createModule(llm, [
+      { name: 'web_search', description: 'Search the web', kind: 'tool' },
+      { name: 'web_fetch', description: 'Fetch a URL', kind: 'tool' },
+      { name: 'generate_final_output', description: 'intrinsic', kind: 'intrinsic' },
+    ]);
+
+    const start = createEntity({ id: 'u1', type: 'user_input', summary: 'task' });
+    const goal = createEntity({ id: 'f1', type: 'final_output', summary: 'answer' });
+
+    const efsm = await mod.plan(start, goal);
+
+    // 起始锚点(1a) + 至多 4 段规划 = 至多 5 锚点
+    expect(efsm.anchors.length).toBeLessThanOrEqual(5);
+    // 验证 maxDepth 不会导致无限拆段
+    expect(efsm.transitions.length).toBeLessThanOrEqual(4);
+  });
+
+  it('治本 B：suggestIntermediateEntities prompt 注入剩余段数（SEGMENT BUDGET）', async () => {
+    // 累积所有 chat 调用，验证至少一次包含 SEGMENT BUDGET
+    const allPrompts: string[] = [];
+    const llm = {
+      name: 'llm',
+      initialize: async () => {},
+      getClient: () => ({}) as never,
+      setDefaultModel: () => {},
+      getDefaultModel: () => 'test',
+      chat: vi.fn(async (req: { messages: Array<{ role: string; content: string }> }) => {
+        allPrompts.push(req.messages[0]?.content ?? '');
+        return {
+          id: 'r', object: 'chat.completion', created: 1, model: 'test',
+          choices: [{ index: 0, message: { role: 'assistant', content: '[]' }, finishReason: 'stop' }],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        };
+      }),
+      async *chatStream() {},
+      extract: vi.fn(async () => undefined),
+    } as unknown as LlmModule;
+
+    const mod = createModule(llm, [
+      { name: 'web_search', description: 'Search the web', kind: 'tool' },
+      { name: 'generate_final_output', description: 'intrinsic', kind: 'intrinsic' },
+    ]);
+
+    const start = createEntity({ id: 'u1', type: 'user_input' });
+    const goal = createEntity({ id: 'f1', type: 'final_output' });
+
+    await mod.plan(start, goal);
+
+    // 治本 B：验证 suggestIntermediateEntities 收到的 prompt 包含 SEGMENT BUDGET
+    // （不是 selectTools 的 prompt —— selectTools 是工具选择提示，不含段数预算）
+    const suggestPrompt = allPrompts.find((p) => p.includes('planning assistant') && p.includes('intermediate entity'));
+    expect(suggestPrompt).toBeDefined();
+    expect(suggestPrompt).toContain('SEGMENT BUDGET');
+    expect(suggestPrompt).toMatch(/used 0 of 5 segments/);
+  });
+
+  it('治本 C：段数超限时 suggestIntermediateEntities 不调 LLM 直接返回空', async () => {
+    // 模拟 LLM 持续建议拆段 + 验证：第二轮后 segmentCount 已用完，
+    // 第三次调用 LLM 时，治本 C 应在调用前直接返回 []，避免继续拆段。
+    let callCount = 0;
+    const llm = {
+      name: 'llm',
+      initialize: async () => {},
+      getClient: () => ({}) as never,
+      setDefaultModel: () => {},
+      getDefaultModel: () => 'test',
+      chat: vi.fn(async () => {
+        callCount++;
+        // 每次都建议继续拆段
+        return {
+          id: 'r', object: 'chat.completion', created: 1, model: 'test',
+          choices: [{
+            index: 0,
+            message: { role: 'assistant', content: '[{"type":"tool_result","description":"x"}]' },
+            finishReason: 'stop',
+          }],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        };
+      }),
+      async *chatStream() {},
+      extract: vi.fn(async () => undefined),
+    } as unknown as LlmModule;
+
+    const mod = createModule(llm, [
+      { name: 'web_search', description: 'Search the web', kind: 'tool' },
+      { name: 'web_fetch', description: 'Fetch a URL', kind: 'tool' },
+      { name: 'generate_final_output', description: 'intrinsic', kind: 'intrinsic' },
+    ]);
+
+    const start = createEntity({ id: 'u1', type: 'user_input' });
+    const goal = createEntity({ id: 'f1', type: 'final_output' });
+
+    const efsm = await mod.plan(start, goal);
+
+    // 治本 C：超限后直接 fallback，不再调 LLM
+    // 由于 maxDepth=2 + 段数预估，实际调 LLM 次数应该被严格控制
+    expect(efsm.anchors.length).toBeLessThanOrEqual(5);
+    // LLM 调用次数 ≤ maxSegments（每个锚点最多调 1 次）
+    expect(callCount).toBeLessThanOrEqual(5);
+  });
+
+  it('治本 C：段数预估在递归深处直接走 fallback（不调 LLM）', async () => {
+    // 验证：即使 LLM 持续建议拆段，深层递归会被段数预估拦截
+    // maxDepth=2 时，depth=2 处的 worstCaseAdditionalSegments = 1，
+    // 配合已用段数会超过 maxSegments 时直接走 fallback
+    let callCount = 0;
+    const llm = {
+      name: 'llm',
+      initialize: async () => {},
+      getClient: () => ({}) as never,
+      setDefaultModel: () => {},
+      getDefaultModel: () => 'test',
+      chat: vi.fn(async () => {
+        callCount++;
+        return {
+          id: 'r', object: 'chat.completion', created: 1, model: 'test',
+          choices: [{
+            index: 0,
+            message: { role: 'assistant', content: '[{"type":"tool_result","description":"x"}]' },
+            finishReason: 'stop',
+          }],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        };
+      }),
+      async *chatStream() {},
+      extract: vi.fn(async () => undefined),
+    } as unknown as LlmModule;
+
+    const mod = createModule(llm, [
+      { name: 'web_search', description: 'Search the web', kind: 'tool' },
+      { name: 'generate_final_output', description: 'intrinsic', kind: 'intrinsic' },
+    ]);
+
+    const start = createEntity({ id: 'u1', type: 'user_input' });
+    const goal = createEntity({ id: 'f1', type: 'final_output' });
+
+    const efsm = await mod.plan(start, goal);
+
+    // 验证最终 EFSM 段数被约束
+    expect(efsm.anchors.length).toBeLessThanOrEqual(5);
+    // LLM 调用次数应被严格控制（治本 C 拦截）
+    expect(callCount).toBeLessThanOrEqual(6); // maxSegments + 1 容差
   });
 });

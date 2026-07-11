@@ -51,6 +51,15 @@ interface PlanningContext {
    * 超过 maxSegments 时强制 fallback 到内禀能力单锚点。
    */
   segmentCount: number;
+  /**
+   * 治本 C：段数共享引用（让 LLM 闭包能实时读取已用段数）
+   *
+   * 之前 LLM 在 suggestIntermediateEntities 时拿不到 segmentCount，
+   * 所以无法判断"再分就超限了"，会一直建议拆段。
+   * 现在通过对象引用让 LLM 实时读取，用于在 prompt 中显示
+   * "已用 X/总 Y" + "再分就超限"的明确提示。
+   */
+  segmentTracker: { current: number };
 }
 
 /** 锚点条目：每个锚点及其对应的可用工具列表 + 转换的输入/输出实体需求 */
@@ -95,8 +104,19 @@ export class AnchorPlannerModule implements IModule {
 
   private ctx: ModuleContext | null = null;
 
-  /** 最大递归深度，默认 3（允许到 5a/5b） */
-  private readonly maxDepth = 3;
+  /**
+   * 最大递归深度（治本 — Part II Task 22 修订：从 3 降到 2）
+   *
+   * 实测分析：在 maxDepth=N 的情况下，单条递归路径最坏段数为 1 + 2×N：
+   *   - depth=0: 拆为 start→middle→goal (2 段)
+   *   - depth=1: 拆为 start→middle2→middle + middle→goal (4 段)
+   *   - depth=2: 拆为 start→middle3→middle2 + middle2→middle + middle→goal (6 段)
+   *   - depth=3: 8 段...
+   *
+   * 旧 maxDepth=3 在 LLM 持续建议拆段时会产生 7+ 段，导致 LLM 在累积上下文过载后迷失方向。
+   * 降到 2 后理论最坏段数 = 1 + 2×2 = 5 段，与 maxSegments 对齐。
+   */
+  private readonly maxDepth = 2;
 
   /**
    * EFSM 段数预算（Part II Task 22 修复 — planner 拆段质量）
@@ -150,6 +170,7 @@ export class AnchorPlannerModule implements IModule {
     const pc = this.buildPlanningContext(failureReason);
     // Part II Task 22：段数计数器，规划时从 0 开始累加
     pc.segmentCount = 0;
+    pc.segmentTracker.current = 0; // 同步 segmentTracker
     const anchorEntries = await this.planRecursive(start, goal, 0, pc);
     return this.assembleEFSM(anchorEntries, goal, pc.tools);
   }
@@ -243,7 +264,7 @@ export class AnchorPlannerModule implements IModule {
       // 优先通过 LLM 选择工具（理念 7），失败时回退到内禀能力
       const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
       if (llmTools.length > 0) {
-        pc.segmentCount++;
+        pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
         return [this.buildAnchorWithTools(start, goal, llmTools)];
       }
       const intrinsicToolNames = pc.tools
@@ -254,8 +275,45 @@ export class AnchorPlannerModule implements IModule {
           `Anchor planning exceeded maximum recursion depth (${this.maxDepth}) and no intrinsic fallback available`,
         );
       }
-      pc.segmentCount++;
+      pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
       return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
+    }
+
+    // 治本 C（段数预估）：在递归/调 LLM 前预估"如果继续二分最多会产生多少段"，
+    // 超过 maxSegments 时直接走 fallback，根本不调 LLM。
+    //
+    // 数学分析：在 maxDepth=N、当前 depth=d 的位置，如果继续二分最坏情况：
+    //   - 每一层递归最坏产生 2 段（左右各 1 段），但当前这层会替代为 1 段 fallback
+    //   - 剩余递归深度 = (maxDepth - d)
+    //   - 最坏新增段数 ≈ 1 + 2 × (maxDepth - d) - 1 = 2 × (maxDepth - d) + 1
+    //
+    // 实测：旧 maxDepth=3 时，深层递归会撑到 7+ 段，LLM 在累积上下文过载后迷失方向。
+    // 现在 maxDepth=2、提前段数预估，最坏 5 段，LLM 不会失向。
+    const remainingDepth = Math.max(0, this.maxDepth - depth);
+    const worstCaseAdditionalSegments = 2 * remainingDepth + 1;
+    const projectedTotal = pc.segmentCount + worstCaseAdditionalSegments;
+    if (projectedTotal > this.maxSegments) {
+      this.emitPlanningStep({
+        depth, start: entityInfo(start), goal: entityInfo(goal),
+        route: { direct: false, matchedTools: [] },
+        middleSuggestion: null, decision: 'max_segments',
+      });
+      // 段数预算不足：直接走 fallback 单锚点，不调 LLM 也不递归
+      const intrinsicToolNames = pc.tools
+        .filter((t) => t.kind === 'intrinsic')
+        .map((t) => t.name);
+      if (intrinsicToolNames.length > 0) {
+        pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
+        return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
+      }
+      const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
+      if (llmTools.length > 0) {
+        pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
+        return [this.buildAnchorWithTools(start, goal, llmTools)];
+      }
+      throw new Error(
+        `Anchor planning projected ${projectedTotal} segments > max ${this.maxSegments} and no fallback available`,
+      );
     }
 
     // Part II Task 22 治标 D：段数预算
@@ -274,12 +332,12 @@ export class AnchorPlannerModule implements IModule {
         .filter((t) => t.kind === 'intrinsic')
         .map((t) => t.name);
       if (intrinsicToolNames.length > 0) {
-        pc.segmentCount++;
+        pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
         return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
       }
       const llmTools = await pc.llm.selectTools({ start, goal, tools: pc.tools });
       if (llmTools.length > 0) {
-        pc.segmentCount++;
+        pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
         return [this.buildAnchorWithTools(start, goal, llmTools)];
       }
       // 既无内禀能力也无 LLM 工具 → 抛错
@@ -353,14 +411,14 @@ export class AnchorPlannerModule implements IModule {
       process.stderr.write(`[debug] D${depth} ${start.type}→${goal.type} selectTools=${JSON.stringify(llmSelectedTools)} route.direct=${route.direct} matchedTools=${JSON.stringify(route.matchedTools.map((t) => t.name))}\n`);
     }
     if (llmSelectedTools.length > 0) {
-      pc.segmentCount++;
+      pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
       return [this.buildAnchorWithTools(start, goal, llmSelectedTools)];
     }
 
     // 5. LLM 选择失败 → 使用 RoutePlanner 匹配的工具（如有）
     if (route.direct && route.matchedTools.length > 0) {
       const matchedNames = route.matchedTools.map((t) => t.name);
-      pc.segmentCount++;
+      pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
       return [this.buildAnchorWithTools(start, goal, matchedNames)];
     }
 
@@ -372,7 +430,7 @@ export class AnchorPlannerModule implements IModule {
       if (registrar) {
         const createdToolName = await registrar.createToolFromLLM(start, goal);
         if (createdToolName) {
-          pc.segmentCount++;
+          pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
           return [this.buildAnchorWithTools(start, goal, [createdToolName])];
         }
       }
@@ -381,7 +439,7 @@ export class AnchorPlannerModule implements IModule {
       );
     }
     const intrinsicToolNames = intrinsicTools.map((t) => t.name);
-    pc.segmentCount++;
+    pc.segmentCount++; pc.segmentTracker.current = pc.segmentCount;
     return [this.buildAnchorWithTools(start, goal, intrinsicToolNames)];
   }
 
@@ -391,14 +449,16 @@ export class AnchorPlannerModule implements IModule {
   private buildPlanningContext(failureReason?: string): PlanningContext {
     const toolRegistry = this.buildToolRegistry();
     const tools = toolRegistry.getAll();
-    const llm = this.createPlanningLLM(failureReason);
+    // 治本 C：段数共享引用，LLM 闭包可实时读取已用段数
+    const segmentTracker = { current: 0 };
+    const llm = this.createPlanningLLM(failureReason, segmentTracker);
     const routePlanner = new RoutePlanner(toolRegistry, llm);
     const importanceScorer = new ImportanceScorer();
     const anchorRoutePlanner = new AnchorRoutePlanner(
       llm,
       this.importanceThreshold,
     );
-    return { routePlanner, anchorRoutePlanner, importanceScorer, tools, llm, segmentCount: 0 };
+    return { routePlanner, anchorRoutePlanner, importanceScorer, tools, llm, segmentCount: 0, segmentTracker };
   }
 
   /**
@@ -425,11 +485,16 @@ export class AnchorPlannerModule implements IModule {
     // 回退：直接从 ToolModule 取（未注册 ToolRegistrarModule 时）
     const tools = this.ctx.getModule<{
       name: string;
-      getManager(): { getAll(): { name: string; description: string }[] };
+      getManager(): { getAll(): { name: string; description: string; kind?: 'tool' | 'intrinsic' }[] };
     }>('tools');
     const mgr = tools?.getManager();
     const realTools: ToolDescription[] = mgr
-      ? mgr.getAll().map((t) => ({ name: t.name, description: t.description, kind: 'tool' as const }))
+      ? mgr.getAll().map((t) => ({
+          name: t.name,
+          description: t.description,
+          // 透传 kind（默认 'tool'）；测试和内禀能力工具可显式标 'intrinsic'
+          kind: (t.kind ?? 'tool') as 'tool' | 'intrinsic',
+        }))
       : [];
     return { getAll: () => realTools };
   }
@@ -466,8 +531,13 @@ export class AnchorPlannerModule implements IModule {
    *
    * @param failureReason 可选的失败原因（replan 时传入），注入到规划 prompt 中，
    *                      使 LLM 能感知上次失败的原因并尝试不同的方法
+   * @param segmentTracker 可选的段数共享引用（治本 C），让 suggestIntermediateEntities
+   *                       实时感知已用/剩余段数。当剩余 ≤ 0 时直接返回 []，避免继续拆段。
    */
-  private createPlanningLLM(failureReason?: string): PlanningLLM {
+  private createPlanningLLM(
+    failureReason?: string,
+    segmentTracker?: { current: number },
+  ): PlanningLLM {
     if (!this.ctx) throw new Error('AnchorPlannerModule not initialized');
     const llm = this.ctx.getModule<LlmModule>('llm');
     if (!llm) throw new Error('LlmModule not available');
@@ -484,11 +554,34 @@ export class AnchorPlannerModule implements IModule {
           ? this.buildFailureContext(failureReason)
           : '';
 
+        // 治本 B + C：实时段数预算注入
+        // 让 LLM 在 suggest 时就知道"再分就超限了"，避免建议无意义的中间实体。
+        // 实测：之前 LLM 拿不到 segmentCount，会在 7 段路径上持续建议拆段（伪路径）。
+        // 现在注入"已用 X / 总 Y" + "剩余 ≤0 必须返回 []" 的硬约束。
+        const usedSegments = segmentTracker?.current ?? 0;
+        const remainingSegments = this.maxSegments - usedSegments;
+        // 治本 C：剩余段数 ≤ 0 时直接返回空，不调 LLM，
+        // 避免在超限状态下 LLM 仍建议拆段（让 planRecursive 走 fallback 单锚点路径）
+        if (remainingSegments <= 0) {
+          return [];
+        }
+
+        const budgetLine = `SEGMENT BUDGET: You have used ${usedSegments} of ${this.maxSegments} segments. ` +
+          `You can suggest AT MOST ${remainingSegments} more intermediate entities in THIS call, ` +
+          `and each suggested entity will use 1 more segment. ` +
+          (remainingSegments === 1
+            ? `⚠️ This is your LAST chance to suggest an intermediate — only do so if ABSOLUTELY necessary. ` +
+              `If the task can be done in 1 step with available tools, return [].\n`
+            : remainingSegments <= 2
+            ? `⚠️ Be conservative — only suggest intermediates for genuinely heterogeneous-type transformations.\n`
+            : ``);
+
         const prompt = `You are a planning assistant. Given a start entity and a goal entity, suggest 1-3 intermediate entity types that could help transform the start into the goal.
 
 Start entity: ${start.type} (${String(start.summary || '')})
 Goal entity: ${goal.type} (${String(goal.summary || '')})
 
+${budgetLine}
 Available tools (real tools only, exclude intrinsic):
 ${toolDescriptions}${failureContext}
 
@@ -527,6 +620,11 @@ Return ONLY a JSON array of objects with "type", "description", and optional "to
               description: string;
               tools?: string[];
             }>;
+            // 治本 C：截断 LLM 超过 remainingSegments 的建议
+            // 即便 LLM 没遵守 budgetLine 提示，仍在代码层强制执行
+            if (parsed.length > remainingSegments) {
+              return parsed.slice(0, remainingSegments);
+            }
             return parsed;
           }
         } catch {
