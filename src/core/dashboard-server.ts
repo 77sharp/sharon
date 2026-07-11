@@ -454,6 +454,110 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
   font-size: 11px; font-weight: 600; color: var(--text-secondary);
   margin: 0 0 4px 0; text-transform: uppercase; letter-spacing: 0.5px;
 }
+
+/* ===== v1.4 Part III: UI 与 Part II 能力对齐 ===== */
+
+/* EFSM 进度条（B4） */
+#efsm-progress-bar {
+  position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 20px; padding: 6px 16px; display: none; align-items: center; gap: 12px;
+  font-size: 12px; color: var(--text-secondary); z-index: 10;
+  box-shadow: var(--shadow); min-width: 280px;
+}
+#efsm-progress-bar.show { display: flex; }
+#efsm-progress-bar .progress-text { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+#efsm-progress-bar .progress-original-goal { color: var(--text-tertiary); font-size: 11px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#efsm-progress-bar .progress-track { flex: 1; height: 4px; background: var(--border-light); border-radius: 2px; min-width: 60px; overflow: hidden; }
+#efsm-progress-bar .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.4s, background 0.4s; border-radius: 2px; }
+
+/* ExecutionLog 行（B1） */
+.el-entry {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; margin-bottom: 4px; font-size: 12px; line-height: 1.5;
+  border-radius: var(--radius); border: 1px solid var(--border-light);
+  background: var(--surface); transition: background 0.15s, border-color 0.15s;
+}
+.el-entry.active { background: var(--accent-light); border-color: var(--accent-border); }
+.el-entry .el-step { display: inline-block; padding: 1px 7px; border-radius: 4px; font-size: 10px; font-weight: 600; min-width: 80px; text-align: center; }
+.el-entry .el-step.capture-input { background: #DBEAFE; color: #1E40AF; }
+.el-entry .el-step.build-and-call { background: #FEF3C7; color: #92400E; }
+.el-entry .el-step.execute-tools { background: #EDE9FE; color: #6D28D9; }
+.el-entry .el-step.emit-and-stance { background: #D1FAE5; color: #065F46; }
+.el-entry .el-tool { font-size: 11px; color: var(--accent); font-family: monospace; }
+.el-entry .el-duration { color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-size: 11px; min-width: 50px; }
+.el-entry .el-time { color: var(--text-tertiary); font-size: 10px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.el-entry .el-round { font-size: 10px; color: var(--text-tertiary); }
+
+/* StateStack 行（B2） */
+.ss-frame {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 10px 12px; margin-bottom: 6px; background: var(--surface);
+  display: flex; gap: 10px; align-items: center; font-size: 12px; position: relative;
+}
+.ss-frame.top { border-color: var(--accent); border-width: 2px; }
+.ss-frame.evicting { animation: ssPulse 1s ease-in-out infinite; border-color: #C75050; }
+@keyframes ssPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(199,80,80,0.0); }
+  50% { box-shadow: 0 0 0 4px rgba(199,80,80,0.4); }
+}
+.ss-frame .ss-depth {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; background: var(--bg); border-radius: 50%;
+  font-size: 10px; font-weight: 600; color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+.ss-frame.top .ss-depth { background: var(--accent-light); color: var(--accent); border-color: var(--accent-border); }
+.ss-frame .ss-id { font-family: monospace; font-size: 11px; color: var(--text); }
+.ss-frame .ss-time { color: var(--text-tertiary); font-size: 10px; margin-left: auto; }
+.ss-frame .ss-tag { font-size: 9px; padding: 1px 6px; border-radius: 8px; }
+.ss-frame .ss-tag.top { background: var(--accent-light); color: var(--accent); }
+.ss-stack-meta { font-size: 11px; color: var(--text-tertiary); padding: 8px 4px; margin-bottom: 6px; display: flex; gap: 14px; }
+.ss-stack-meta strong { color: var(--text); font-weight: 600; }
+
+/* Checkpoints 行（B3） */
+.cp-row {
+  display: flex; gap: 10px; align-items: center; padding: 7px 10px; margin-bottom: 4px;
+  background: var(--surface); border: 1px solid var(--border-light); border-radius: var(--radius);
+  font-size: 12px; cursor: pointer; transition: border-color 0.15s;
+}
+.cp-row:hover { border-color: var(--border); }
+.cp-row .cp-step { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 500; background: #EDE9FE; color: #6D28D9; }
+.cp-row .cp-round { font-size: 11px; color: var(--text-tertiary); min-width: 56px; }
+.cp-row .cp-count { font-size: 11px; color: var(--text-secondary); }
+.cp-row .cp-hash { font-family: monospace; font-size: 10px; color: var(--text-tertiary); margin-left: auto; }
+.cp-detail { padding: 8px 12px; background: var(--bg); border-radius: 4px; margin: 4px 0 6px 12px; font-size: 11px; color: var(--text-secondary); display: none; }
+.cp-detail.show { display: block; }
+.cp-detail .cp-inter-id { font-family: monospace; font-size: 10px; color: var(--text-tertiary); }
+
+/* 锚点双栏布局（B5） */
+.anchor-dual-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.anchor-req, .anchor-state { padding: 8px 10px; border-radius: var(--radius); font-size: 12px; }
+.anchor-req { border: 1px solid #94A3B8; background: rgba(148,163,184,0.04); }
+.anchor-state { border: 1px solid #10B981; background: rgba(16,185,129,0.04); }
+.anchor-req h4, .anchor-state h4 { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; color: var(--text-tertiary); }
+.anchor-req .ar-type, .anchor-state .ar-type { color: var(--accent); font-size: 11px; font-weight: 600; }
+.anchor-req .ar-list, .anchor-state .ar-list { margin-top: 4px; font-size: 11px; color: var(--text-secondary); }
+.anchor-req .ar-list .matched, .anchor-state .ar-list .matched { color: var(--s-done); font-weight: 600; }
+
+/* 验证器结果（B6） */
+.verifier-results { margin-top: 8px; }
+.verifier-row { display: flex; align-items: center; gap: 6px; padding: 4px 0; font-size: 12px; }
+.verifier-row .vr-name { min-width: 110px; color: var(--text); }
+.verifier-row .vr-badge { font-size: 9px; padding: 2px 7px; border-radius: 8px; font-weight: 600; }
+.verifier-row .vr-badge.intermediate { background: #DBEAFE; color: #1E40AF; }
+.verifier-row .vr-badge.preStanceOutput { background: #F3E8FF; color: #6B21A8; }
+.verifier-row .vr-badge.output { background: #FFEDD5; color: #C2410C; }
+.verifier-row .vr-valid { color: var(--s-done); font-weight: 500; }
+.verifier-row .vr-invalid { color: var(--s-failed); font-weight: 500; }
+.verifier-row .vr-reason { color: var(--text-tertiary); font-size: 11px; margin-left: 6px; }
+
+/* 实体 taskContext 标记（B7） */
+.entity-card .task-relevance { font-size: 9px; padding: 1px 6px; border-radius: 8px; margin-left: 6px; font-weight: 600; }
+.entity-card .task-relevance.relevant { background: #FFEDD5; color: #C2410C; }
+.entity-card .task-relevance.irrelevant { background: #DBEAFE; color: #1E40AF; }
+.entity-card .task-relevance.neutral { display: none; }
+.entity-card .importance { font-size: 10px; color: var(--text-tertiary); margin-left: 6px; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -470,6 +574,11 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
 </header>
 <div class="main">
   <div id="graph-panel">
+    <div id="efsm-progress-bar">
+      <span class="progress-text">🔄 Segment <span id="ep-current">0</span> / <span id="ep-total">0</span></span>
+      <span class="progress-original-goal">原始目标: <span id="ep-goal"></span></span>
+      <div class="progress-track"><div class="progress-fill" id="ep-fill"></div></div>
+    </div>
     <svg id="graph-svg"></svg>
     <div id="graph-empty">
       <div class="spinner"></div>
@@ -481,6 +590,8 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
       <div class="item"><span class="swatch" style="background:var(--s-done)"></span>完成</div>
       <div class="item"><span class="swatch" style="background:var(--s-failed)"></span>失败</div>
       <div class="item"><span class="swatch" style="background:var(--s-alternate)"></span>备用路径</div>
+      <div class="item"><span class="swatch" style="background:#94A3B8"></span>requiredState 需求（主观约束）</div>
+      <div class="item"><span class="swatch" style="background:#10B981"></span>entryState 状态（客观快照）</div>
     </div>
   </div>
   <div id="panel-divider"></div>
@@ -490,6 +601,9 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
       <div class="tab" data-tab="entities">数据实体<span class="count" id="entity-count"></span></div>
       <div class="tab" data-tab="planning">规划树<span class="count" id="planning-count"></span></div>
       <div class="tab" data-tab="timeline">时间线<span class="count" id="timeline-count"></span></div>
+      <div class="tab" data-tab="execution-log">执行日志<span class="count" id="execution-log-count"></span></div>
+      <div class="tab" data-tab="state-stack">状态栈<span class="count" id="state-stack-count"></span></div>
+      <div class="tab" data-tab="checkpoints">检查点<span class="count" id="checkpoints-count"></span></div>
     </div>
     <div class="tab-content" id="tab-anchor"><div class="empty">点击图中节点查看详情</div></div>
     <div class="tab-content" id="tab-entities" style="display:none"><div class="empty">等待数据...</div></div>
@@ -535,6 +649,18 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
       <div id="pt-info-panel"><div class="pt-info-empty">点击规划树中的锚点查看详情</div></div>
     </div>
     <div class="tab-content" id="tab-timeline" style="display:none"><div class="empty">等待事件...</div></div>
+    <div class="tab-content" id="tab-execution-log" style="display:none">
+      <div class="efsm-progress-info" id="execution-log-empty" style="display:none"></div>
+      <div id="execution-log-list"></div>
+    </div>
+    <div class="tab-content" id="tab-state-stack" style="display:none">
+      <div class="efsm-progress-info" id="state-stack-empty" style="display:none"></div>
+      <div id="state-stack-list"></div>
+    </div>
+    <div class="tab-content" id="tab-checkpoints" style="display:none">
+      <div class="efsm-progress-info" id="checkpoints-empty" style="display:none"></div>
+      <div id="checkpoints-list"></div>
+    </div>
   </div>
 </div>
 <script>
@@ -551,6 +677,15 @@ var ptTreeModel = null;
 var planningSteps = [];
 var planningTree = null;
 var planningStack = [];
+// v1.4 Part III：UI 与 Part II 能力对齐新增状态
+var executionLogEntries = [];
+var stateStackFrames = []; // { stateId, capturedAt, kind }
+var topStateId = null;
+var checkpointList = []; // { id, stepName, roundIndex, intermediateIds, contextHash, timestamp }
+var lastEfsmProgress = null; // { currentIndex, totalCount, originalGoal }
+var verifierDecisions = []; // { name, valid, reason, hitSource, outputType }
+var lastStateLoaded = null; // { stateId, capturedAt, source, entityCount }
+var activeLogStep = null; // 当前激活的 4 步字符串
 var svg = document.getElementById('graph-svg');
 var graphEmpty = document.getElementById('graph-empty');
 var legend = document.getElementById('legend');
@@ -911,8 +1046,108 @@ function handleEvent(agentEvent) {
     case 'flow_step': handleFlowStep(agentEvent); break;
     case 'tool_call': handleToolCall(d, agentEvent.timestamp); break;
     case 'tool_result': handleToolResult(d, agentEvent.timestamp); break;
+    // v1.4 Part III：UI 与 Part II 能力对齐
+    case 'execution_log_entry': handleExecutionLogEntry(d); break;
+    case 'state_stack_update': handleStateStackUpdate(d); break;
+    case 'checkpoint_created': handleCheckpointCreated(d); break;
+    case 'efsm_progress': handleEfsmProgress(d); break;
+    case 'verifier_decision': handleVerifierDecision(d); break;
+    case 'last_state_loaded': handleLastStateLoaded(d); break;
   }
   updateCounts();
+}
+
+// v1.4 Part III：execution_log_entry 处理
+function handleExecutionLogEntry(d) {
+  if (!d || !d.entry) return;
+  executionLogEntries.push(d.entry);
+  // 同步记录当前激活 step
+  if (d.entry.step) activeLogStep = d.entry.step;
+  renderExecutionLog();
+}
+
+// v1.4 Part III：state_stack_update 处理
+function handleStateStackUpdate(d) {
+  if (!d) return;
+  if (d.kind === 'push' && d.stateId) {
+    stateStackFrames.push({ stateId: d.stateId, capturedAt: d.capturedAt, kind: 'push' });
+    topStateId = d.topStateId || d.stateId;
+  } else if (d.kind === 'pop') {
+    stateStackFrames.push({ stateId: d.stateId, kind: 'pop' });
+    if (stateStackFrames.length > 0) {
+      // 移除最顶层 push 帧
+      for (var i = stateStackFrames.length - 1; i >= 0; i--) {
+        if (stateStackFrames[i].kind === 'push') {
+          stateStackFrames.splice(i, 1);
+          break;
+        }
+      }
+    }
+    topStateId = d.topStateId || null;
+  } else if (d.kind === 'overflow_evict') {
+    stateStackFrames.push({ stateId: d.stateId, kind: 'overflow_evict' });
+    // 移除最底层 push 帧
+    for (var i = 0; i < stateStackFrames.length; i++) {
+      if (stateStackFrames[i].kind === 'push') {
+        stateStackFrames.splice(i, 1);
+        break;
+      }
+    }
+  }
+  renderStateStack();
+}
+
+// v1.4 Part III：checkpoint_created 处理
+function handleCheckpointCreated(d) {
+  if (!d || !d.checkpoint) return;
+  checkpointList.push(d.checkpoint);
+  renderCheckpoints();
+}
+
+// v1.4 Part III：efsm_progress 处理
+function handleEfsmProgress(d) {
+  if (!d) return;
+  lastEfsmProgress = d;
+  var bar = document.getElementById('efsm-progress-bar');
+  if (!bar) return;
+  if (d.totalCount <= 0) {
+    bar.classList.remove('show');
+    return;
+  }
+  bar.classList.add('show');
+  document.getElementById('ep-current').textContent = String(d.currentIndex + 1);
+  document.getElementById('ep-total').textContent = String(d.totalCount);
+  document.getElementById('ep-goal').textContent = d.originalGoal || '(无)';
+  var pct = Math.max(0, Math.min(100, (d.currentIndex + 1) / d.totalCount * 100));
+  var fill = document.getElementById('ep-fill');
+  fill.style.width = pct + '%';
+  // 黄→绿渐变 (按比例 0-100%)
+  var r = Math.round(217 + (91 - 217) * (pct / 100));
+  var g = Math.round(119 + (159 - 119) * (pct / 100));
+  var b = Math.round(87 + (142 - 87) * (pct / 100));
+  fill.style.background = 'rgb(' + r + ',' + g + ',' + b + ')';
+}
+
+// v1.4 Part III：verifier_decision 处理
+function handleVerifierDecision(d) {
+  if (!d) return;
+  verifierDecisions.push(d);
+  renderVerifierResults();
+}
+
+// v1.4 Part III：last_state_loaded 处理
+function handleLastStateLoaded(d) {
+  if (!d) return;
+  lastStateLoaded = d;
+  // 提示可以加到 timeline
+  timelineEntries.push({
+    type: 'flow', icon: '♻\ufe0f', color: '#5B9F8E',
+    tag: '<span class="tag phase">跨任务衔接</span>',
+    title: '已加载上次任务状态 (stateId=' + d.stateId + ')',
+    desc: 'entityCount=' + d.entityCount + ' source=' + d.source,
+    ts: new Date(d.capturedAt).toLocaleTimeString('zh-CN', { hour12: false }),
+  });
+  renderTimeline();
 }
 
 function handleEFSMGraph(d) {
@@ -1006,9 +1241,166 @@ function updateCounts() {
   var ec = document.getElementById('entity-count');
   var tc = document.getElementById('timeline-count');
   var pc = document.getElementById('planning-count');
+  var elc = document.getElementById('execution-log-count');
+  var ssc = document.getElementById('state-stack-count');
+  var cpc = document.getElementById('checkpoints-count');
   if (entityList.length > 0) ec.textContent = '(' + entityList.length + ')';
   if (timelineEntries.length > 0) tc.textContent = '(' + timelineEntries.length + ')';
   if (planningSteps.length > 0) pc.textContent = '(' + planningSteps.length + ')';
+  if (executionLogEntries.length > 0) elc.textContent = '(' + executionLogEntries.length + ')';
+  if (stateStackFrames.length > 0) ssc.textContent = '(' + stateStackFrames.length + ')';
+  if (checkpointList.length > 0) cpc.textContent = '(' + checkpointList.length + ')';
+}
+
+// ===== v1.4 Part III：B1/B2/B3/B5/B6/B7 渲染函数 =====
+
+// B1: ExecutionLog 渲染
+function renderExecutionLog() {
+  var listEl = document.getElementById('execution-log-list');
+  var emptyEl = document.getElementById('execution-log-empty');
+  if (!listEl) return;
+  if (executionLogEntries.length === 0) {
+    if (emptyEl) { emptyEl.style.display = ''; emptyEl.textContent = '等待执行日志...'; }
+    listEl.innerHTML = '';
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = 'none';
+  var html = '';
+  executionLogEntries.forEach(function(entry, i) {
+    var isActive = entry.step === activeLogStep;
+    var stepLabel = entry.step || '?';
+    var stepClass = (entry.step || '').replace(/[^a-z-]/g, '');
+    var time = new Date(entry.timestamp).toLocaleTimeString('zh-CN', { hour12: false });
+    var dur = entry.durationMs !== undefined ? (entry.durationMs + 'ms') : '';
+    var tool = entry.toolName ? ('tool:' + entry.toolName) : '';
+    var round = entry.roundIndex !== undefined ? ('round:' + (entry.roundIndex + 1)) : '';
+    html += '<div class="el-entry' + (isActive ? ' active' : '') + '">';
+    html += '<span class="el-step ' + escXml(stepClass) + '">' + escXml(stepLabel) + '</span>';
+    if (tool) html += '<span class="el-tool">' + escXml(tool) + '</span>';
+    if (round) html += '<span class="el-round">' + escXml(round) + '</span>';
+    if (dur) html += '<span class="el-duration">' + escXml(dur) + '</span>';
+    html += '<span class="el-time">' + escXml(time) + '</span>';
+    html += '</div>';
+  });
+  listEl.innerHTML = html;
+  listEl.scrollTop = listEl.scrollHeight;
+}
+
+// B2: StateStack 渲染
+function renderStateStack() {
+  var listEl = document.getElementById('state-stack-list');
+  var emptyEl = document.getElementById('state-stack-empty');
+  if (!listEl) return;
+  // 只保留 push 帧（不重复显示 pop/evict 操作）
+  var pushFrames = stateStackFrames.filter(function(f) { return f.kind === 'push'; });
+  if (pushFrames.length === 0) {
+    if (emptyEl) { emptyEl.style.display = ''; emptyEl.textContent = '等待状态栈事件...'; }
+    listEl.innerHTML = '';
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = 'none';
+  var html = '<div class="ss-stack-meta">';
+  html += '<span>栈深: <strong>' + pushFrames.length + '</strong></span>';
+  if (topStateId) html += '<span>栈顶: <strong>' + escXml(topStateId.slice(0, 12)) + '</strong></span>';
+  html += '</div>';
+  // 从栈顶到栈底展示
+  for (var i = pushFrames.length - 1; i >= 0; i--) {
+    var f = pushFrames[i];
+    var isTop = (i === pushFrames.length - 1);
+    var time = f.capturedAt ? new Date(f.capturedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+    html += '<div class="ss-frame' + (isTop ? ' top' : '') + '">';
+    html += '<span class="ss-depth">' + (i + 1) + '</span>';
+    html += '<span class="ss-id">' + escXml(f.stateId || '?') + '</span>';
+    if (isTop) html += '<span class="ss-tag top">TOP</span>';
+    html += '<span class="ss-time">' + escXml(time) + '</span>';
+    html += '</div>';
+  }
+  // 显示最近的 pop/evict 操作
+  var recentPops = stateStackFrames.filter(function(f) { return f.kind === 'pop' || f.kind === 'overflow_evict'; }).slice(-3);
+  if (recentPops.length > 0) {
+    html += '<div class="ss-stack-meta" style="margin-top:12px">';
+    html += '<span>最近弹出/驱逐: ' + recentPops.map(function(f) { return f.kind + ' ' + (f.stateId ? f.stateId.slice(0, 12) : '?'); }).join(', ') + '</span>';
+    html += '</div>';
+  }
+  listEl.innerHTML = html;
+}
+
+// B3: Checkpoints 渲染
+function renderCheckpoints() {
+  var listEl = document.getElementById('checkpoints-list');
+  var emptyEl = document.getElementById('checkpoints-empty');
+  if (!listEl) return;
+  if (checkpointList.length === 0) {
+    if (emptyEl) { emptyEl.style.display = ''; emptyEl.textContent = '等待检查点事件...'; }
+    listEl.innerHTML = '';
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = 'none';
+  // 按 roundIndex 排序
+  var sorted = checkpointList.slice().sort(function(a, b) { return a.roundIndex - b.roundIndex; });
+  var html = '';
+  sorted.forEach(function(cp, i) {
+    var time = new Date(cp.timestamp).toLocaleTimeString('zh-CN', { hour12: false });
+    html += '<div class="cp-row" data-cp-index="' + i + '">';
+    html += '<span class="cp-step">' + escXml(cp.stepName || '?') + '</span>';
+    html += '<span class="cp-round">round ' + (cp.roundIndex + 1) + '</span>';
+    html += '<span class="cp-count">' + (cp.intermediateIds ? cp.intermediateIds.length : 0) + ' intermediates</span>';
+    html += '<span class="cp-hash">' + escXml((cp.contextHash || '').slice(0, 8)) + '</span>';
+    html += '<span class="cp-hash" style="margin-left:6px">' + escXml(time) + '</span>';
+    html += '</div>';
+    // 详情行（默认隐藏）
+    var detailHtml = '<div class="cp-detail" data-cp-detail="' + i + '">';
+    detailHtml += '<div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px">intermediateIds:</div>';
+    if (cp.intermediateIds && cp.intermediateIds.length > 0) {
+      cp.intermediateIds.forEach(function(id) {
+        detailHtml += '<div class="cp-inter-id">' + escXml(id) + '</div>';
+      });
+    } else {
+      detailHtml += '<div class="cp-inter-id">(none)</div>';
+    }
+    detailHtml += '</div>';
+    html += detailHtml;
+  });
+  listEl.innerHTML = html;
+  // 绑定点击展开
+  listEl.querySelectorAll('.cp-row').forEach(function(row) {
+    row.addEventListener('click', function() {
+      var idx = row.getAttribute('data-cp-index');
+      var detail = listEl.querySelector('[data-cp-detail="' + idx + '"]');
+      if (detail) detail.classList.toggle('show');
+    });
+  });
+}
+
+// B6: Verifier Results 渲染（在锚点详情 tab 内）
+function renderVerifierResults() {
+  if (verifierDecisions.length === 0) return;
+  var anchorEl = document.getElementById('tab-anchor');
+  if (!anchorEl) return;
+  // 找到或创建 verifier-results 区块
+  var section = anchorEl.querySelector('.verifier-results');
+  if (!section) {
+    section = document.createElement('div');
+    section.className = 'verifier-results section';
+    var h3 = document.createElement('h3');
+    h3.textContent = '验证器决策';
+    section.appendChild(h3);
+    anchorEl.appendChild(section);
+  }
+  var html = '';
+  verifierDecisions.forEach(function(v) {
+    var src = v.hitSource || 'output';
+    var validClass = v.valid ? 'vr-valid' : 'vr-invalid';
+    var validText = v.valid ? '✓ 通过' : '✗ 失败';
+    html += '<div class="verifier-row">';
+    html += '<span class="vr-name">' + escXml(v.name) + '</span>';
+    html += '<span class="vr-badge ' + escXml(src) + '">' + escXml(src) + '</span>';
+    html += '<span class="' + validClass + '">' + validText + '</span>';
+    if (v.outputType) html += '<span style="color:var(--text-tertiary);font-size:11px">type=' + escXml(v.outputType) + '</span>';
+    if (!v.valid && v.reason) html += '<span class="vr-reason">' + escXml(v.reason) + '</span>';
+    html += '</div>';
+  });
+  section.innerHTML = '<h3>验证器决策</h3>' + html;
 }
 
 // ===== 渲染 =====
@@ -1026,16 +1418,51 @@ function renderAnchorDetail() {
   html += '<div class="row"><span class="label">\\u72b6\\u6001</span><span class="value"><span class="badge ' + info.status + '">' + info.status + '</span></span></div>';
   html += '</div>';
 
-  html += '<div class="section"><h3>\\u8f93\\u5165\\u5b9e\\u4f53</h3>';
+  // v1.4 Part III (B5)：双栏布局 requiredState vs entryState
   if (a.inputTypes && a.inputTypes.length > 0) {
+    // 收集当前已存在的实体（entryState 实际状态）
+    var inputTypeSet = {};
+    a.inputTypes.forEach(function(t) { inputTypeSet[t] = true; });
+    var actualEntities = entityList.filter(function(e) { return inputTypeSet[e.type]; });
+
+    html += '<div class="section"><h3>\\u72b6\\u6001 vs \\u9700\\u6c42\\uff08\\u951a\\u70b9\\u53cc\\u680f\\uff09</h3>';
+    html += '<div class="anchor-dual-col">';
+    // 左栏：requiredState 需求
+    html += '<div class="anchor-req">';
+    html += '<h4>requiredState \\u9700\\u6c42\\uff08\\u4e3b\\u89c2\\u7ea6\\u675f\\uff09</h4>';
     a.inputTypes.forEach(function(t, i) {
-      var desc = a.inputDescriptions ? a.inputDescriptions[i] || '' : '';
-      html += '<div class="row"><span class="label">' + escXml(t) + '</span><span class="value">' + escXml(desc) + '</span></div>';
+      var desc = a.inputDescriptions ? (a.inputDescriptions[i] || '') : '';
+      var hasMatch = actualEntities.some(function(e) { return e.type === t; });
+      html += '<div class="ar-type' + (hasMatch ? ' matched' : '') + '">' + escXml(t) + '</div>';
+      html += '<div class="ar-list">';
+      if (hasMatch) {
+        actualEntities.filter(function(e) { return e.type === t; }).forEach(function(e) {
+          html += '<div class="matched">\\u2713 ' + escXml(e.summary || e.id).substring(0, 60) + '</div>';
+        });
+      } else {
+        html += '<div>(' + escXml(desc || '\\u672a\\u63d0\\u4f9b') + ')</div>';
+      }
+      html += '</div>';
     });
-  } else {
-    html += '<div class="row"><span class="value" style="color:#999">(\\u65e0)</span></div>';
+    html += '</div>';
+    // 右栏：entryState 实际状态
+    html += '<div class="anchor-state">';
+    html += '<h4>entryState \\u72b6\\u6001\\uff08\\u5ba2\\u89c2\\u5feb\\u7167\\uff09</h4>';
+    if (actualEntities.length > 0) {
+      actualEntities.forEach(function(e) {
+        var isRequired = inputTypeSet[e.type];
+        html += '<div class="ar-type' + (isRequired ? ' matched' : '') + '">' + escXml(e.type) + '</div>';
+        html += '<div class="ar-list">';
+        html += '<div' + (isRequired ? ' class="matched"' : '') + '>' + escXml(e.summary || e.id).substring(0, 60) + '</div>';
+        html += '</div>';
+      });
+    } else {
+      html += '<div class="ar-list" style="color:var(--text-tertiary)">(\\u5c1a\\u672a\\u6355\\u83b7\\u5b9e\\u4f53\\uff0c\\u951a\\u70b9\\u672a\\u5230\\u8fbe)</div>';
+    }
+    html += '</div>';
+    html += '</div>'; // anchor-dual-col
+    html += '</div>';
   }
-  html += '</div>';
 
   // 理念 14：Anchor 无 outputEntity，输出实体属于 Transition（路径）
   // 查找与该锚点相关的 transition 信息（输入/输出实体、可用工具、验证器、最大轮数）
@@ -1082,15 +1509,32 @@ function renderEntities() {
   var el = document.getElementById('tab-entities');
   if (entityList.length === 0) { el.innerHTML = '<div class="empty">\\u7b49\\u5f85\\u6570\\u636e...</div>'; return; }
   var html = '';
+  // v1.4 Part III (B7)：按 importance 降序排列
+  var sorted = entityList.slice().sort(function(a, b) {
+    var ai = (a.importance !== undefined) ? a.importance : 0.5;
+    var bi = (b.importance !== undefined) ? b.importance : 0.5;
+    return bi - ai;
+  });
   var byType = {};
-  entityList.forEach(function(e) { if (!byType[e.type]) byType[e.type] = []; byType[e.type].push(e); });
+  sorted.forEach(function(e) { if (!byType[e.type]) byType[e.type] = []; byType[e.type].push(e); });
   Object.keys(byType).forEach(function(type) {
     html += '<div class="section"><h3>' + escXml(type) + ' (' + byType[type].length + ')</h3>';
     byType[type].forEach(function(e) {
       var prov = e.provenance || {};
+      // v1.4 Part III (B7)：taskContext 角标
+      // importance 0-1：>0.7 视为"任务相关"(🔥)，<0.3 视为"任务无关"(❄️)，其余无角标
+      var imp = (e.importance !== undefined) ? e.importance : 0.5;
+      var relevanceBadge = '';
+      if (imp > 0.7) {
+        relevanceBadge = '<span class="task-relevance relevant">\\ud83d\\udd25 \\u4efb\\u52a1\\u76f8\\u5173</span>';
+      } else if (imp < 0.3) {
+        relevanceBadge = '<span class="task-relevance irrelevant">\\u2744\\ufe0f \\u4efb\\u52a1\\u65e0\\u5173</span>';
+      }
       html += '<div class="entity-card">';
       html += '<span class="type">' + escXml(e.type) + '</span>';
       if (e.verified) html += '<span class="verified">\\u2713</span>';
+      html += relevanceBadge;
+      if (e.importance !== undefined) html += '<span class="importance">imp=' + e.importance.toFixed(2) + '</span>';
       html += '<div class="summary">' + escXml(e.summary || '(\\u65e0\\u6458\\u8981)').substring(0, 120) + '</div>';
       html += '<div class="prov">' + (prov.tool ? '\\u5de5\\u5177: ' + escXml(prov.tool) : '') + (prov.llm ? ' \\u00b7 LLM' : '') + (prov.anchorId ? ' \\u00b7 ' + escXml(prov.anchorId) : '') + '</div>';
       html += '</div>';

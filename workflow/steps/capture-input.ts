@@ -27,10 +27,18 @@ export async function captureInput(ctx: WorkflowContext): Promise<StepResult> {
   const startTs = Date.now();
 
   // 执行轨迹（Part II Task 12）：步骤入口
-  ctx.executionLog.push({
-    step: 'capture-input',
+  const entryIn = {
+    step: 'capture-input' as const,
     timestamp: startTs,
     input: { userInput: ctx.userInput?.slice(0, 200) },
+  };
+  ctx.executionLog.push(entryIn);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤入口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryIn,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   const session = ctx.getModule<SessionModule>('session');
@@ -49,12 +57,20 @@ export async function captureInput(ctx: WorkflowContext): Promise<StepResult> {
   ctx.sessionMessages = session.getManager().getMessages() as SessionMessage[];
 
   // 执行轨迹：步骤出口
-  ctx.executionLog.push({
-    step: 'capture-input',
+  const entryOut = {
+    step: 'capture-input' as const,
     timestamp: Date.now(),
     input: { userInput: ctx.userInput?.slice(0, 200) },
     output: { userEntity: ctx.anchorContext.userEntity?.summary?.slice(0, 200) },
     durationMs: Date.now() - startTs,
+  };
+  ctx.executionLog.push(entryOut);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤出口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryOut,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   return { action: 'continue' };

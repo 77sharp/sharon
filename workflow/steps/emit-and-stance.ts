@@ -34,10 +34,18 @@ export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
   let output = ctx.anchorContext.getOutput();
 
   // 执行轨迹：步骤入口
-  ctx.executionLog.push({
-    step: 'emit-and-stance',
+  const entryIn = {
+    step: 'emit-and-stance' as const,
     timestamp: startTs,
     input: { draftOutputSummary: output?.summary?.slice(0, 200) },
+  };
+  ctx.executionLog.push(entryIn);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤入口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryIn,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   // Fallback：如果 inner loop 没有产出 output 实体（如 maxRounds 到期时 LLM 一直在做工具调用），
@@ -102,12 +110,20 @@ export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
     }
   }
   // 执行轨迹：步骤出口
-  ctx.executionLog.push({
-    step: 'emit-and-stance',
+  const entryOut = {
+    step: 'emit-and-stance' as const,
     timestamp: Date.now(),
     input: { draftOutputSummary: output?.summary?.slice(0, 200) },
     output: { finalResponseLength: ctx.finalResponse?.length ?? 0 },
     durationMs: Date.now() - startTs,
+  };
+  ctx.executionLog.push(entryOut);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤出口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryOut,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   return { action: 'break' };

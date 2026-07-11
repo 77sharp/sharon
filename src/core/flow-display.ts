@@ -166,6 +166,20 @@ export function clearFlowDisplayEmitter(): void {
 }
 
 /**
+ * v1.4 Part III：通用扩展事件发射器
+ * 由模块（verifier / context-builder 等）使用，发送非 flow_step 的扩展事件
+ * （verifier_decision / efsm_progress 等）
+ */
+export function emitExtensionEvent(type: AgentEvent['type'], data: unknown): void {
+  if (!eventEmitter) return;
+  try {
+    eventEmitter({ type, data, timestamp: new Date() });
+  } catch {
+    // 发射失败不影响主流程
+  }
+}
+
+/**
  * 发射 flow_step 事件
  * @param data 流程步骤数据
  */

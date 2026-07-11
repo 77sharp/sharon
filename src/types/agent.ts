@@ -266,6 +266,14 @@ export interface AgentConfig {
 
 /**
  * Agent 事件类型
+ *
+ * v1.4 Part III 新增（UI 与 Part II 能力对齐）：
+ * - execution_log_entry：单条 ExecutionLogEntry（4 步流程每步的进入/退出 + durationMs）
+ * - state_stack_update：stateStack push/pop 事件
+ * - checkpoint_created：execute-tools 每轮的 ExecutionCheckpoint
+ * - efsm_progress：currentIndex / totalCount / originalGoal
+ * - verifier_decision：含 hitSource（intermediate / preStanceOutput / output）
+ * - last_state_loaded：跨任务衔接恢复信号
  */
 export type AgentEventType =
   | 'message'
@@ -279,7 +287,13 @@ export type AgentEventType =
   | 'done'
   | 'plan_update'
   | 'flow_step'
-  | 'efsm_graph';
+  | 'efsm_graph'
+  | 'execution_log_entry'
+  | 'state_stack_update'
+  | 'checkpoint_created'
+  | 'efsm_progress'
+  | 'verifier_decision'
+  | 'last_state_loaded';
 
 export interface StreamDeltaEventData {
   text: string;
@@ -292,8 +306,13 @@ export interface StreamDeltaEventData {
 export interface FlowStepEventData {
   /** 设计理念编号（1-14），undefined 表示通用阶段 */
   concept?: number;
-  /** 6 步子规划流程编号（1-6），undefined 表示非子规划步骤 */
-  step?: number;
+  /**
+   * 主步骤标识（v1.4 Part III 改为 4 步字符串）
+   * - 'capture-input' / 'build-and-call' / 'execute-tools' / 'emit-and-stance'
+   * - 旧版 number（1-6）保留为兼容，按映射表转换：
+   *   1→capture-input, 2/3/4→build-and-call, 5→execute-tools, 6→emit-and-stance
+   */
+  step?: 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance' | number;
   /** 状态：开始 / 进行中 / 完成 / 失败 */
   status: 'start' | 'progress' | 'done' | 'failed' | 'rollback' | 'alternate';
   /** 理念/步骤的简短标题 */
@@ -372,6 +391,108 @@ export interface EFSMGraphEventData {
     /** 最终决策 */
     decision: 'recurse' | 'direct' | 'fallback' | 'max_depth' | 'invalid_middle' | 'max_segments';
   };
+}
+
+// ════════════════════════════════════════════════════════════════
+// v1.4 Part III 新增事件数据接口（UI 与 Part II 能力对齐）
+// ════════════════════════════════════════════════════════════════
+
+/**
+ * ExecutionLogEntry 事件数据
+ * 4 步流程每步的进入/退出记录，含 durationMs
+ */
+export interface ExecutionLogEntryEventData {
+  /** 单条 entry 引用 */
+  entry: {
+    step: 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance';
+    toolName?: string;
+    timestamp: number;
+    durationMs?: number;
+    roundIndex?: number;
+    output?: unknown;
+  };
+  /** 当前轮次（1-based） */
+  currentStepIndex: number;
+  /** 总步骤数 */
+  totalSteps: number;
+}
+
+/**
+ * StateStack 更新事件数据
+ * stateStack push/pop 时触发
+ */
+export interface StateStackUpdateEventData {
+  /** 操作类型 */
+  kind: 'push' | 'pop' | 'overflow_evict';
+  /** 涉及的 stateId（push 时是新 state，pop/evict 时是被移除的 state） */
+  stateId?: string;
+  /** 捕获时间（push 时） */
+  capturedAt?: number;
+  /** 当前栈深 */
+  depth: number;
+  /** 栈顶的 stateId（push 后或 pop 后） */
+  topStateId?: string;
+}
+
+/**
+ * ExecutionCheckpoint 创建事件数据
+ * execute-tools 每轮循环结束时触发
+ */
+export interface CheckpointCreatedEventData {
+  /** 单条 checkpoint 引用 */
+  checkpoint: {
+    id: string;
+    stepName: string;
+    roundIndex: number;
+    intermediateIds: string[];
+    contextHash: string;
+    timestamp: number;
+  };
+}
+
+/**
+ * EFSM 任务进度事件数据
+ * 段进度变化时触发
+ */
+export interface EFSMProgressEventData {
+  /** 当前段索引（0-based） */
+  currentIndex: number;
+  /** 总段数 */
+  totalCount: number;
+  /** 原始目标描述 */
+  originalGoal: string;
+}
+
+/**
+ * 验证器决策事件数据
+ * 验证完成时触发，含 hitSource 标识
+ */
+export interface VerifierDecisionEventData {
+  /** 验证器名称 */
+  name: string;
+  /** 是否通过 */
+  valid: boolean;
+  /** 失败原因（valid=false 时有值） */
+  reason?: string;
+  /** 命中来源（验证输出实体来自哪一层） */
+  hitSource?: 'intermediate' | 'preStanceOutput' | 'output';
+  /** 实际验证的输出类型 */
+  outputType?: string;
+}
+
+/**
+ * 跨任务衔接加载事件数据
+ * loadLastSystemState 后触发
+ */
+export interface LastStateLoadedEventData {
+  /** 加载的 stateId */
+  stateId: string;
+  /** 原始捕获时间 */
+  capturedAt: number;
+  /** 数据来源（文件路径） */
+  source: string;
+  /** 恢复的实体数 */
+  entityCount: number;
 }
 
 /**

@@ -23,6 +23,7 @@ import type {
 } from '../anchor/types.js';
 import { getRequiredState } from '../anchor/types.js';
 import type { LlmModule } from './llm-module.js';
+import { emitExtensionEvent } from '../flow-display.js';
 import { existsSync, statSync, openSync, readSync, closeSync, readdirSync, renameSync, mkdirSync } from 'node:fs';
 import { join, extname, basename, dirname } from 'node:path';
 
@@ -85,11 +86,64 @@ export class VerifierModule implements IModule {
         continue;
       }
       const result = await Promise.resolve(verifier.verify(anchorCtx));
+
+      // v1.4 Part III：emit verifier_decision 事件（含 hitSource）
+      this.emitVerifierDecision(name, result, anchorCtx);
+
       if (!result.valid) {
         return result;
       }
     }
     return { valid: true };
+  }
+
+  /**
+   * v1.4 Part III：emit verifier_decision 事件
+   * hitSource 取值：
+   * - 'intermediate': 在 intermediate 实体中匹配
+   * - 'preStanceOutput': 在 preStanceOutput 中匹配
+   * - 'output': 在 output 实体中匹配（兜底）
+   */
+  private emitVerifierDecision(
+    name: string,
+    result: VerifierResult,
+    anchorCtx: AnchorContext,
+  ): void {
+    try {
+      const expectedType = anchorCtx.transition?.outputEntity.type;
+      let hitSource: 'intermediate' | 'preStanceOutput' | 'output' | undefined;
+
+      if (result.valid && expectedType) {
+        // 优先级 1：intermediate 命中
+        const intermediates = anchorCtx.getIntermediateEntities?.() || [];
+        if (intermediates.some((e) => e.type === expectedType)) {
+          hitSource = 'intermediate';
+        } else {
+          // 优先级 2：preStanceOutput 命中
+          const preOutput = anchorCtx.getPreStanceOutput?.();
+          if (preOutput && (preOutput.type === expectedType ||
+              preOutput.type === 'draft_output' || preOutput.type === 'final_output')) {
+            hitSource = 'preStanceOutput';
+          } else {
+            // 优先级 3：output 兜底
+            const output = anchorCtx.getOutput?.();
+            if (output) {
+              hitSource = 'output';
+            }
+          }
+        }
+      }
+
+      emitExtensionEvent('verifier_decision', {
+        name,
+        valid: result.valid,
+        reason: result.reason,
+        hitSource,
+        outputType: expectedType,
+      });
+    } catch {
+      // ignore
+    }
   }
 
   /**

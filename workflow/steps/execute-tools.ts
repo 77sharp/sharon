@@ -8,6 +8,7 @@
  * - 仅记录 intermediateIds + contextHash，辅助失败回退分析
  */
 import type { WorkflowContext, StepResult } from '../types.js';
+import type { ExecutionCheckpoint } from '../../src/core/anchor/types.js';
 import type { ToolModule, SkillModule, SessionModule } from '../../src/core/module-registry.js';
 import type { ToolRegistrarModule, ToolRegistrationRequest } from '../../src/core/modules/tool-registrar-module.js';
 import { createToolResultMessage } from '../../src/core/session-manager.js';
@@ -29,17 +30,20 @@ function hashContext(ctx: WorkflowContext): string {
 /**
  * Part II Task 13：创建 ExecutionCheckpoint（路径内检查点）
  * 推入 ctx.checkpoints，**不**进入 EFSM 状态流转
+ * @returns 创建的 checkpoint 对象（v1.4 Part III：供 emit 事件用）
  */
-function createCheckpoint(ctx: WorkflowContext): void {
-  if (!ctx.anchorContext) return;
-  ctx.checkpoints.push({
+function createCheckpoint(ctx: WorkflowContext): ExecutionCheckpoint | null {
+  if (!ctx.anchorContext) return null;
+  const cp: ExecutionCheckpoint = {
     id: `cp_${randomUUID().slice(0, 8)}`,
     stepName: 'execute-tools',
     roundIndex: ctx.roundCount,
     intermediateIds: ctx.anchorContext.getIntermediateEntities().map((e) => e.id),
     contextHash: hashContext(ctx),
     timestamp: Date.now(),
-  });
+  };
+  ctx.checkpoints.push(cp);
+  return cp;
 }
 
 /**
@@ -358,12 +362,20 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
       // Part II Task 12：执行轨迹 - 工具调用开始
       const toolStartTs = Date.now();
-      ctx.executionLog.push({
-        step: 'execute-tools',
+      const toolEntryIn = {
+        step: 'execute-tools' as const,
         toolName: tc.function.name,
         timestamp: toolStartTs,
         input: args,
         roundIndex: ctx.roundCount,
+      };
+      ctx.executionLog.push(toolEntryIn);
+
+      // v1.4 Part III：emit execution_log_entry 事件（工具调用开始）
+      ctx.emit?.('execution_log_entry', {
+        entry: toolEntryIn,
+        currentStepIndex: ctx.executionLog.length - 1,
+        totalSteps: ctx.executionLog.length,
       });
 
       onToolCallStart?.(tc.function.name, args);
@@ -374,14 +386,22 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
       // Part II Task 12：执行轨迹 - 工具调用结束
       const toolEndTs = Date.now();
-      ctx.executionLog.push({
-        step: 'execute-tools',
+      const toolEntryOut = {
+        step: 'execute-tools' as const,
         toolName: tc.function.name,
         timestamp: toolEndTs,
         input: args,
         output: result.success ? 'success' : `error: ${result.error || 'unknown'}`,
         durationMs: toolEndTs - toolStartTs,
         roundIndex: ctx.roundCount,
+      };
+      ctx.executionLog.push(toolEntryOut);
+
+      // v1.4 Part III：emit execution_log_entry 事件（工具调用结束）
+      ctx.emit?.('execution_log_entry', {
+        entry: toolEntryOut,
+        currentStepIndex: ctx.executionLog.length - 1,
+        totalSteps: ctx.executionLog.length,
       });
 
       // 记录到历史（用于后续去重）
@@ -603,7 +623,20 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   // Part II Task 13：每轮工具调用结束 → 创建 ExecutionCheckpoint
   // 路径内检查点（轻量级）≠ 新锚点（理念 18 边界）
   if (ctx.hasToolCalls) {
-    createCheckpoint(ctx);
+    const cp = createCheckpoint(ctx);
+    // v1.4 Part III：emit checkpoint_created 事件
+    if (cp) {
+      ctx.emit?.('checkpoint_created', {
+        checkpoint: {
+          id: cp.id,
+          stepName: cp.stepName,
+          roundIndex: cp.roundIndex,
+          intermediateIds: [...cp.intermediateIds],
+          contextHash: cp.contextHash,
+          timestamp: cp.timestamp,
+        },
+      });
+    }
   }
 
   // 轮次限制：每执行一轮工具调用，roundCount++；达到 maxRounds 时强制跳出工具循环

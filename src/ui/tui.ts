@@ -9,6 +9,12 @@
 
 import { Agent } from '../core/agent.js';
 import type { AgentEvent, FlowStepEventData } from '../types/index.js';
+import type {
+  ExecutionLogEntryEventData,
+  EFSMProgressEventData,
+  VerifierDecisionEventData,
+  LastStateLoadedEventData,
+} from '../types/agent.js';
 import { StreamAssembler } from './stream-assembler.js';
 import { wrapText, visibleWidth, stripAnsi } from './ansi.js';
 import { renderSimpleMarkdown } from './markdown.js';
@@ -49,6 +55,36 @@ export class SharonTUI {
   // 转义序列缓冲区
   private escBuffer = '';
 
+  // v1.4 Part III：4 步流程标签映射
+  private static readonly STEP_LABEL: Record<string, string> = {
+    'capture-input': '📥 捕获输入',
+    'build-and-call': '🛠️ 构建与调用',
+    'execute-tools': '⚙️ 执行工具',
+    'emit-and-stance': '📤 输出与立场',
+  };
+
+  // v1.4 Part III：旧 number → 4 步字符串兼容映射
+  private static readonly LEGACY_STEP_NAME_MAP: Record<number, string> = {
+    1: 'capture-input',
+    2: 'build-and-call',
+    3: 'build-and-call',
+    4: 'build-and-call',
+    5: 'execute-tools',
+    6: 'emit-and-stance',
+  };
+
+  // v1.4 Part III：累积 ExecutionLogEntry（按路径分组）
+  private executionLogBuffer: ExecutionLogEntryEventData['entry'][] = [];
+
+  // v1.4 Part III：最近一次 EFSM 进度（用于覆盖式更新）
+  private lastEFSMProgress: EFSMProgressEventData | null = null;
+
+  // v1.4 Part III：累积 verifier_decision（按路径分组）
+  private verifierDecisionBuffer: VerifierDecisionEventData[] = [];
+
+  // v1.4 Part III：当前正在执行的步骤（用于决定是否输出 ExecutionLog）
+  private currentInnerLoopStep: 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance' | null = null;
+
   constructor(agent: Agent) {
     this.agent = agent;
     this.streamAssembler = new StreamAssembler();
@@ -76,6 +112,8 @@ export class SharonTUI {
     this.writeln(theme.header(`╔${border}╗`));
     this.writeln(theme.header('║    欢迎进入sharon本地模型执行框架    ║'));
     this.writeln(theme.header(`╚${border}╝`));
+    // v1.4 Part III：第一原则 banner（锚点=状态，路径=执行）
+    this.writeln(theme.dim('── 第一原则：锚点 = 状态记录点（不执行）；路径 = 任务执行轨迹 ──'));
     this.writeln();
   }
 
@@ -155,12 +193,29 @@ export class SharonTUI {
     };
     const s = statusMap[data.status];
 
-    // 标签：理念/步骤编号
+    // 标签：理念/步骤编号（v1.4 Part III：4 步字符串标签 + 旧 number 兼容）
     let tag: string;
     if (data.concept) {
       tag = `理念 ${data.concept}`;
-    } else if (data.step) {
-      tag = `步骤 ${data.step}/6`;
+    } else if (data.step !== undefined) {
+      const stepKey = String(data.step);
+      let stepLabel: string;
+      if (typeof data.step === 'number') {
+        // 旧 number 兼容：1→capture-input, 2/3/4→build-and-call, 5→execute-tools, 6→emit-and-stance
+        const mapped = SharonTUI.LEGACY_STEP_NAME_MAP[data.step];
+        if (mapped) {
+          stepLabel = SharonTUI.STEP_LABEL[mapped] || mapped;
+        } else {
+          stepLabel = `步骤 ${data.step}/6`;
+        }
+        // DEBUG 模式输出"step 数值已弃用"提示
+        if (process.env.DEBUG || process.env.SHARON_DEBUG === 'on') {
+          this.writeln(theme.dim(`⚠️ step 数值（${data.step}）已弃用，请改用 4 步字符串`));
+        }
+      } else {
+        stepLabel = SharonTUI.STEP_LABEL[stepKey] || stepKey;
+      }
+      tag = stepLabel;
     } else {
       tag = '阶段';
     }
@@ -191,6 +246,74 @@ export class SharonTUI {
 
     // 底部
     this.writeln(theme.border('└' + '─'.repeat(innerWidth) + '┘'));
+  }
+
+  /**
+   * v1.4 Part III (A2)：打印路径执行轨迹
+   * 在 emit-and-stance 步骤开始时输出
+   */
+  private printExecutionLog(): void {
+    if (this.executionLogBuffer.length === 0) return;
+    this.writeln();
+    this.writeln(theme.accent('📋 路径执行轨迹:'));
+    for (const entry of this.executionLogBuffer) {
+      const stepLabel = SharonTUI.STEP_LABEL[entry.step] || entry.step;
+      const duration = entry.durationMs !== undefined ? ` ${entry.durationMs}ms` : '';
+      let toolInfo = '';
+      if (entry.toolName) {
+        toolInfo = ` [tool:${entry.toolName}`;
+        if (entry.roundIndex !== undefined) {
+          toolInfo += ` round:${entry.roundIndex}`;
+        }
+        toolInfo += ']';
+      }
+      this.writeln(`  ${theme.dim('•')} ${theme.assistantText(stepLabel)}${theme.dim(duration)}${theme.dim(toolInfo)}`);
+    }
+    // 输出后清空（防止下次 emit-and-stance 重复输出）
+    this.executionLogBuffer = [];
+  }
+
+  /**
+   * v1.4 Part III (A3)：打印 EFSM 任务进度
+   * 同一任务多次 progress 事件时覆盖前一行（用 ANSI 光标回退）
+   */
+  private printEFSMProgress(data: EFSMProgressEventData): void {
+    this.lastEFSMProgress = data;
+    const displayIdx = data.currentIndex + 1;
+    const text = `🔄 段 ${displayIdx}/${data.totalCount} → 原始目标: ${data.originalGoal || '(无)'}`;
+    // 同一任务多次 progress 时，向上回退一行覆盖
+    if (this.processing) {
+      this.write(`\x1b[1A\r${theme.dim(text)}\x1b[K\n`);
+    } else {
+      this.writeln(theme.dim(text));
+    }
+  }
+
+  /** v1.4 Part III (A4)：lastStateLoaded 提示 */
+  private printLastStateLoaded(data: LastStateLoadedEventData): void {
+    this.writeln(theme.system(`♻️ 已加载上次任务的 user/stance 实体 (stateId=${data.stateId})`));
+  }
+
+  /** v1.4 Part III (A6)：verifier_decision 输出 */
+  private printVerifierDecision(data: VerifierDecisionEventData): void {
+    if (data.valid) {
+      const type = data.outputType ? `, type=${data.outputType}` : '';
+      this.writeln(theme.success(`✅ 验证通过（命中 ${data.hitSource ?? 'output'}${type}）`));
+    } else {
+      const reason = data.reason ? `, reason=${data.reason}` : '';
+      this.writeln(theme.error(`❌ 验证失败（来源 ${data.hitSource ?? 'output'}${reason}）`));
+    }
+  }
+
+  /** v1.4 Part III (A6)：累积的 verifier_decision 一次性输出（emit-and-stance 时触发） */
+  private printVerifierDecisionBuffer(): void {
+    if (this.verifierDecisionBuffer.length === 0) return;
+    this.writeln();
+    this.writeln(theme.accent('🔍 验证器决策:'));
+    for (const vd of this.verifierDecisionBuffer) {
+      this.printVerifierDecision(vd);
+    }
+    this.verifierDecisionBuffer = [];
   }
 
   /** 更新输入提示行（TTY 模式下重绘当前行） */
@@ -336,8 +459,72 @@ export class SharonTUI {
       case 'flow_step': {
         // 流程展示卡片：理念 → 代码落点 → 现场数据
         const flowData = event.data as FlowStepEventData;
+        // v1.4 Part III：记录当前正在执行的 4 步之一（用于决定何时输出 ExecutionLog）
+        if (flowData.step !== undefined) {
+          if (typeof flowData.step === 'string') {
+            this.currentInnerLoopStep = flowData.step;
+            // 切到 emit-and-stance 时输出 ExecutionLog 与 VerifierDecision
+            if (flowData.step === 'emit-and-stance' && flowData.status === 'start') {
+              this.printExecutionLog();
+              this.printVerifierDecisionBuffer();
+            }
+          } else if (typeof flowData.step === 'number') {
+            // 旧 number 兼容：同步更新 currentInnerLoopStep
+            const mapped = SharonTUI.LEGACY_STEP_NAME_MAP[flowData.step] as
+              | 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance'
+              | undefined;
+            if (mapped) this.currentInnerLoopStep = mapped;
+          }
+        }
         this.clearInputLine();
         this.printFlowStep(flowData);
+        break;
+      }
+
+      // v1.4 Part III：4 步流程轨迹
+      case 'execution_log_entry': {
+        const logData = event.data as ExecutionLogEntryEventData;
+        this.executionLogBuffer.push(logData.entry);
+        break;
+      }
+
+      // v1.4 Part III：EFSM 任务进度
+      case 'efsm_progress': {
+        const progData = event.data as EFSMProgressEventData;
+        this.printEFSMProgress(progData);
+        break;
+      }
+
+      // v1.4 Part III：跨任务衔接恢复信号
+      case 'last_state_loaded': {
+        const lsData = event.data as LastStateLoadedEventData;
+        this.printLastStateLoaded(lsData);
+        break;
+      }
+
+      // v1.4 Part III：验证器决策
+      case 'verifier_decision': {
+        const vdData = event.data as VerifierDecisionEventData;
+        this.verifierDecisionBuffer.push(vdData);
+        break;
+      }
+
+      // v1.4 Part III：stateStack 推送/弹出/超限驱逐（实时可见）
+      case 'state_stack_update': {
+        // 不在 TUI 喧宾夺主，仅在 state 栈变化时打一行提示（debug 友好）
+        const sd = event.data as { kind: string; depth: number; stateId?: string; topStateId?: string };
+        if (process.env.DEBUG || process.env.SHARON_DEBUG === 'on') {
+          this.writeln(theme.dim(`[state-stack] ${sd.kind} depth=${sd.depth}${sd.stateId ? ' stateId=' + sd.stateId : ''}`));
+        }
+        break;
+      }
+
+      // v1.4 Part III：路径内检查点
+      case 'checkpoint_created': {
+        const cpData = event.data as { checkpoint: { id: string; stepName: string; roundIndex: number; intermediateIds: string[]; contextHash: string; timestamp: number } };
+        if (process.env.DEBUG || process.env.SHARON_DEBUG === 'on') {
+          this.writeln(theme.dim(`[checkpoint] ${cpData.checkpoint.id} round=${cpData.checkpoint.roundIndex} hash=${cpData.checkpoint.contextHash.slice(0, 8)}`));
+        }
         break;
       }
     }
@@ -465,6 +652,12 @@ export class SharonTUI {
 
     this.processing = true;
     this.streamAssembler.clear(`run-${this.streamRunCounter}`);
+
+    // v1.4 Part III：新任务开始时重置累积缓冲
+    this.executionLogBuffer = [];
+    this.verifierDecisionBuffer = [];
+    this.currentInnerLoopStep = null;
+    this.lastEFSMProgress = null;
 
     try {
       for await (const _ of this.agent.sendMessageStream(input)) {

@@ -363,10 +363,34 @@ export class WorkflowEngine {
     const state = repository.captureState();
     this.stateStack.push(state);
 
+    // v1.4 Part III：state_stack_update 事件（push）
+    this.emitEvent({
+      type: 'state_stack_update',
+      data: {
+        kind: 'push',
+        stateId: state.stateId,
+        capturedAt: state.capturedAt,
+        depth: this.stateStack.length,
+        topStateId: this.stateStack[this.stateStack.length - 1]?.stateId,
+      },
+      timestamp: new Date(),
+    });
+
     // 深度超限：移除栈底最老状态
     const maxDepth = this.config.maxStateStackDepth ?? 32;
     if (this.stateStack.length > maxDepth) {
-      this.stateStack.shift();
+      const evicted = this.stateStack.shift();
+      // v1.4 Part III：state_stack_update 事件（overflow_evict）
+      this.emitEvent({
+        type: 'state_stack_update',
+        data: {
+          kind: 'overflow_evict',
+          stateId: evicted?.stateId,
+          depth: this.stateStack.length,
+          topStateId: this.stateStack[this.stateStack.length - 1]?.stateId,
+        },
+        timestamp: new Date(),
+      });
     }
     return true;
   }
@@ -481,6 +505,25 @@ export class WorkflowEngine {
     const state = await this.loadLastSystemState();
     if (!state) return false;
     this.setLastSystemState(state);
+
+    // v1.4 Part III：last_state_loaded 事件（跨任务衔接恢复信号）
+    const workspaceDir = this.config.workspaceDir;
+    let source = '<unknown>';
+    if (workspaceDir) {
+      const path = await import('node:path');
+      source = path.join(workspaceDir, '.sharon', 'state', 'last_state.json');
+    }
+    this.emitEvent({
+      type: 'last_state_loaded',
+      data: {
+        stateId: state.stateId,
+        capturedAt: state.capturedAt,
+        source,
+        entityCount: state.entities.length,
+      },
+      timestamp: new Date(),
+    });
+
     return true;
   }
 
@@ -497,6 +540,18 @@ export class WorkflowEngine {
 
     const state = this.stateStack.pop()!;
     repository.restoreState(state);
+
+    // v1.4 Part III：state_stack_update 事件（pop）
+    this.emitEvent({
+      type: 'state_stack_update',
+      data: {
+        kind: 'pop',
+        stateId: state.stateId,
+        depth: this.stateStack.length,
+        topStateId: this.stateStack[this.stateStack.length - 1]?.stateId,
+      },
+      timestamp: new Date(),
+    });
     return true;
   }
 
@@ -665,6 +720,11 @@ export class WorkflowEngine {
         });
       };
     }
+
+    // v1.4 Part III：通用事件发射回调（步骤可转发 execution_log_entry / checkpoint_created 等）
+    ctx.emit = (type: string, data: unknown) => {
+      this.emitEvent({ type: type as never, data, timestamp: new Date() });
+    };
 
     return ctx;
   }

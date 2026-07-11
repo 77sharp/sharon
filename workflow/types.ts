@@ -175,6 +175,13 @@ export interface WorkflowContext {
   onToolCallStart?: (name: string, args: Record<string, unknown>) => void;
   /** 工具调用结果回调 */
   onToolResult?: (name: string, result: unknown) => void;
+  /**
+   * 通用事件发射回调（v1.4 Part III 新增）
+   * 步骤可通过此回调向 engine 转发任意事件（如 execution_log_entry / checkpoint_created）
+   * - type: 事件类型
+   * - data: 事件数据
+   */
+  emit?: (type: string, data: unknown) => void;
 
   /** 扩展元数据（仅用于真正的动态扩展，核心字段已类型化） */
   metadata: Record<string, unknown>;

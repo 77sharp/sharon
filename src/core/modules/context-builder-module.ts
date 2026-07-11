@@ -13,6 +13,7 @@ import type { AgentTool } from '../../types/agent.js';
 import type { Message } from '../../types/api.js';
 import type { Anchor, Transition, DataEntity } from '../anchor/types.js';
 import { ImportanceScorer } from '../anchor/importance-scorer.js';
+import { emitExtensionEvent } from '../flow-display.js';
 
 /** 数据实体 → API 消息映射 */
 export function entityToMessage(entity: DataEntity): Message | undefined {
@@ -130,6 +131,19 @@ export class ContextBuilderModule implements IModule {
    */
   async buildForAnchor(params: BuildForAnchorParams): Promise<BuiltContext> {
     const { transition, anchor, entities, tokenBudget, systemStance } = params;
+
+    // v1.4 Part III：emit efsm_progress 事件（EFSM 任务进度变化时触发）
+    if (params.efsmProgress) {
+      try {
+        emitExtensionEvent('efsm_progress', {
+          currentIndex: params.efsmProgress.currentIndex,
+          totalCount: params.efsmProgress.totalCount,
+          originalGoal: params.efsmProgress.originalGoal || '',
+        });
+      } catch {
+        // ignore
+      }
+    }
 
     // 1. 工具过滤（理念 14：从 Transition 读取）
     const allTools = this.fetchTools();

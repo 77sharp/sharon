@@ -422,10 +422,18 @@ export async function buildAndCall(ctx: WorkflowContext): Promise<StepResult> {
   const startTs = Date.now();
 
   // 执行轨迹：步骤入口
-  ctx.executionLog.push({
-    step: 'build-and-call',
+  const entryIn = {
+    step: 'build-and-call' as const,
     timestamp: startTs,
     input: { messageCount: ctx.messages?.length ?? 0 },
+  };
+  ctx.executionLog.push(entryIn);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤入口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryIn,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   // 阶段 1：构建提示词
@@ -441,8 +449,8 @@ export async function buildAndCall(ctx: WorkflowContext): Promise<StepResult> {
   const callResult = await callApiPhase(ctx);
 
   // 执行轨迹：步骤出口
-  ctx.executionLog.push({
-    step: 'build-and-call',
+  const entryOut = {
+    step: 'build-and-call' as const,
     timestamp: Date.now(),
     input: { messageCount: ctx.messages?.length ?? 0 },
     output: {
@@ -450,6 +458,14 @@ export async function buildAndCall(ctx: WorkflowContext): Promise<StepResult> {
       finalResponseLength: (ctx.finalResponse || ctx.assistantContent || '').length,
     },
     durationMs: Date.now() - startTs,
+  };
+  ctx.executionLog.push(entryOut);
+
+  // v1.4 Part III：emit execution_log_entry 事件（步骤出口）
+  ctx.emit?.('execution_log_entry', {
+    entry: entryOut,
+    currentStepIndex: ctx.executionLog.length - 1,
+    totalSteps: ctx.executionLog.length,
   });
 
   return callResult;
