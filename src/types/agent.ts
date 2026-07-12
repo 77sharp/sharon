@@ -252,7 +252,7 @@ export interface AgentConfig {
   compactionEnabled?: boolean;
   /**
    * 是否启用状态快照（Part I Task 7）
-   * - 默认 false（保持向后兼容）
+   * - 默认 true（v1.4 Part III 改为默认启用，确保 Dashboard 状态栈 tab 正常工作）
    * - true 时 WorkflowEngine 维护 stateStack，失败时完整回退
    * @since Part I Task 7
    */

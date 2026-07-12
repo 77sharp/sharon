@@ -119,6 +119,8 @@ export class WorkflowEngine {
       compactionEnabled: config?.compactionEnabled !== false,
       contextWindowSize: config?.contextWindowSize || 16384,
       workspaceDir: config?.workspaceDir,
+      // v1.4 Part III：默认启用状态快照（确保 Dashboard 状态栈 tab 正常工作）
+      enableStateSnapshot: config?.enableStateSnapshot !== false,
     };
 
     this.stepExecutor = new StepExecutor();
@@ -1022,10 +1024,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
           systemStanceEntity: systemStance,
         },
       );
-      // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
-      if (this.lastFinalOutput) {
-        anchorContext.inputs.push(this.lastFinalOutput);
-      }
+      // v1.4 Part III：跨任务状态衔接统一走 lastSystemState（在 createContext 前已恢复）
+      // 不再通过 lastFinalOutput 单实体注入（避免与 lastSystemState 重复）
       const wfCtx = this.buildAnchorWorkflowContext(
         userMessage,
         anchorContext,
@@ -1129,11 +1129,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       },
                       transition,
                     );
-                    // 理念 1：起始锚点注入上一轮 final_output（跨任务状态衔接）
-                    // 理念 14：context 为目标锚点创建，注入条件改为 transition.from === start
-                    if (this.lastFinalOutput && transition?.from === altSub.start) {
-                      actx.inputs.push(this.lastFinalOutput);
-                    }
+                    // v1.4 Part III：跨任务衔接统一走 lastSystemState，不再单实体注入
                     return actx;
                   },
                   onAnchorExecuted: async (anchorId, entities) => {
@@ -1290,10 +1286,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             if (this.lastSystemState.stance?.id) {
               actx.systemStanceEntity = this.lastSystemState.stance;
             }
-          } else if (this.lastFinalOutput && transition?.from === efsm.start) {
-            // 兼容：旧版仅 lastFinalOutput 时回退
-            actx.inputs.push(this.lastFinalOutput);
           }
+          // v1.4 Part III：lastFinalOutput 兼容回退已移除，统一走 lastSystemState
           return actx;
         },
         onAnchorExecuted: async (anchorId, entities) => {

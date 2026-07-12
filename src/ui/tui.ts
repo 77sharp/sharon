@@ -55,7 +55,7 @@ export class SharonTUI {
   // 转义序列缓冲区
   private escBuffer = '';
 
-  // v1.4 Part III：4 步流程标签映射
+  // v1.4 Part III：4 步内循环标签映射（字符串 step）
   private static readonly STEP_LABEL: Record<string, string> = {
     'capture-input': '📥 捕获输入',
     'build-and-call': '🛠️ 构建与调用',
@@ -63,14 +63,15 @@ export class SharonTUI {
     'emit-and-stance': '📤 输出与立场',
   };
 
-  // v1.4 Part III：旧 number → 4 步字符串兼容映射
-  private static readonly LEGACY_STEP_NAME_MAP: Record<number, string> = {
-    1: 'capture-input',
-    2: 'build-and-call',
-    3: 'build-and-call',
-    4: 'build-and-call',
-    5: 'execute-tools',
-    6: 'emit-and-stance',
+  // v1.4 Part III：规划概念标签映射（数字 step 1-6）
+  // 数字 step 代表规划概念（showStep），不是内循环步骤
+  private static readonly PLANNING_STEP_LABEL: Record<number, string> = {
+    1: '📍 分析起始锚点',
+    2: '📍 分析数据实体',
+    3: '📍 规划路径',
+    4: '📍 找中间锚点',
+    5: '📍 执行任务',
+    6: '📍 模块化',
   };
 
   // v1.4 Part III：累积 ExecutionLogEntry（按路径分组）
@@ -201,17 +202,8 @@ export class SharonTUI {
       const stepKey = String(data.step);
       let stepLabel: string;
       if (typeof data.step === 'number') {
-        // 旧 number 兼容：1→capture-input, 2/3/4→build-and-call, 5→execute-tools, 6→emit-and-stance
-        const mapped = SharonTUI.LEGACY_STEP_NAME_MAP[data.step];
-        if (mapped) {
-          stepLabel = SharonTUI.STEP_LABEL[mapped] || mapped;
-        } else {
-          stepLabel = `步骤 ${data.step}/6`;
-        }
-        // DEBUG 模式输出"step 数值已弃用"提示
-        if (process.env.DEBUG || process.env.SHARON_DEBUG === 'on') {
-          this.writeln(theme.dim(`⚠️ step 数值（${data.step}）已弃用，请改用 4 步字符串`));
-        }
+        // 数字 step = 规划概念（1-6），不是内循环步骤
+        stepLabel = SharonTUI.PLANNING_STEP_LABEL[data.step] || `规划步骤 ${data.step}`;
       } else {
         stepLabel = SharonTUI.STEP_LABEL[stepKey] || stepKey;
       }
@@ -469,11 +461,7 @@ export class SharonTUI {
               this.printVerifierDecisionBuffer();
             }
           } else if (typeof flowData.step === 'number') {
-            // 旧 number 兼容：同步更新 currentInnerLoopStep
-            const mapped = SharonTUI.LEGACY_STEP_NAME_MAP[flowData.step] as
-              | 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance'
-              | undefined;
-            if (mapped) this.currentInnerLoopStep = mapped;
+            // 数字 step = 规划概念，不更新内循环步骤跟踪
           }
         }
         this.clearInputLine();

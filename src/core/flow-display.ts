@@ -126,7 +126,7 @@ export const SUBPLANNING_STEPS = {
   5: {
     title: '系统从端点开始执行已确认可行的任务',
     description:
-      'driveEFSM 按 transitions + guard 驱动锚点流转，每进入一个锚点执行 6 步 inner loop：receive→build→compact→call→tools→emit。',
+      'driveEFSM 按 transitions + guard 驱动锚点流转，每进入一个锚点执行 4 步 inner loop：capture-input→build-and-call→execute-tools→emit-and-stance。',
   },
   6: {
     title: '模块化（LLM/上下文为通用模块）',
@@ -171,7 +171,12 @@ export function clearFlowDisplayEmitter(): void {
  * （verifier_decision / efsm_progress 等）
  */
 export function emitExtensionEvent(type: AgentEvent['type'], data: unknown): void {
-  if (!eventEmitter) return;
+  if (!eventEmitter) {
+    if (process.env.SHARON_DEBUG) {
+      console.warn('[flow-display] eventEmitter not set, event dropped:', type);
+    }
+    return;
+  }
   try {
     eventEmitter({ type, data, timestamp: new Date() });
   } catch {
@@ -219,7 +224,8 @@ export function showConcept(
 }
 
 /**
- * 便捷函数：展示一个 6 步子规划流程步骤
+ * 便捷函数：展示一个规划概念步骤（数字 1-6）
+ * 数字 step 只代表规划概念，不代表内循环步骤
  */
 export function showStep(
   stepNum: keyof typeof SUBPLANNING_STEPS,
@@ -231,6 +237,45 @@ export function showStep(
   const s = SUBPLANNING_STEPS[stepNum];
   emit({
     step: stepNum,
+    status,
+    title: customTitle ?? s.title,
+    description: customDescription ?? s.description,
+    context,
+  });
+}
+
+/**
+ * 便捷函数：展示一个 4 步内循环步骤（字符串）
+ * 与 showStep() 语义分离：数字=规划概念，字符串=内循环步骤
+ */
+export function showInnerLoopStep(
+  step: 'capture-input' | 'build-and-call' | 'execute-tools' | 'emit-and-stance',
+  status: FlowStepEventData['status'],
+  context?: string[],
+  customTitle?: string,
+  customDescription?: string,
+): void {
+  const labels: Record<typeof step, { title: string; description: string }> = {
+    'capture-input': {
+      title: '捕获输入',
+      description: '将用户消息添加到会话管理器并生成 user_input 数据实体',
+    },
+    'build-and-call': {
+      title: '构建与调用',
+      description: '构建上下文（per-anchor 实体选择 + token 预算）→ 检查压缩 → 调用 LLM',
+    },
+    'execute-tools': {
+      title: '执行工具',
+      description: '解析并执行工具/Skill 调用，有调用时 loop 回 build-and-call',
+    },
+    'emit-and-stance': {
+      title: '输出与立场',
+      description: '从锚点输出实体得到最终响应，应用 stance 转换',
+    },
+  };
+  const s = labels[step];
+  emit({
+    step,
     status,
     title: customTitle ?? s.title,
     description: customDescription ?? s.description,

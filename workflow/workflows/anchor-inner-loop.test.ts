@@ -12,7 +12,7 @@
  * - 旧 6 步名（receive-input/build-prompt/check-compact/call-api/emit-response）通过 LEGACY_STEP_NAME_MAP 兼容映射
  */
 import { describe, it, expect } from 'vitest';
-import { anchorInnerLoop, createLegacyInnerLoop } from './anchor-inner-loop.js';
+import { anchorInnerLoop } from './anchor-inner-loop.js';
 import { LEGACY_STEP_NAME_MAP, ANCHOR_INNER_LOOP_STEPS } from '../types.js';
 
 describe('anchorInnerLoop 4-step workflow (Part II Task 19)', () => {
@@ -40,21 +40,5 @@ describe('anchorInnerLoop 4-step workflow (Part II Task 19)', () => {
     expect(LEGACY_STEP_NAME_MAP['check-compact']).toBe('build-and-call');
     expect(LEGACY_STEP_NAME_MAP['call-api']).toBe('build-and-call');
     expect(LEGACY_STEP_NAME_MAP['emit-response']).toBe('emit-and-stance');
-  });
-
-  it('createLegacyInnerLoop produces 6-step workflow for backward compat', () => {
-    const dummyExec = async () => ({ action: 'continue' as const });
-    const legacy = createLegacyInnerLoop(
-      dummyExec, dummyExec, dummyExec, dummyExec, dummyExec, dummyExec,
-    );
-    expect(legacy.steps).toHaveLength(6);
-    expect(legacy.steps.map((s) => s.name)).toEqual([
-      'receive-input',
-      'build-prompt',
-      'check-compact',
-      'call-api',
-      'execute-tools',
-      'emit-response',
-    ]);
   });
 });

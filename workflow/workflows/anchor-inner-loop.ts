@@ -63,37 +63,4 @@ export const anchorInnerLoop: Workflow = {
   },
 };
 
-/**
- * 旧 6 步版本的 anchorInnerLoop（向后兼容）
- *
- * 【重要】保留旧版本供以下场景使用：
- * - 现有测试断言 6 步名
- * - Dashboard 显示 6 步流程的旧数据
- * - 外部脚本依赖 6 步名
- *
- * 通过 createLegacyInnerLoop(workflow) 工厂创建
- */
-export function createLegacyInnerLoop(
-  receiveInput: (...args: any[]) => any,
-  buildPrompt: (...args: any[]) => any,
-  checkCompact: (...args: any[]) => any,
-  callApi: (...args: any[]) => any,
-  executeToolsFn: (...args: any[]) => any,
-  emitResponse: (...args: any[]) => any,
-): Workflow {
-  return {
-    name: 'anchor-inner-loop-legacy',
-    description: '旧版 6 步 anchorInnerLoop（向后兼容）',
-    steps: [
-      { name: 'receive-input', execute: receiveInput },
-      { name: 'build-prompt', execute: buildPrompt },
-      { name: 'check-compact', execute: checkCompact },
-      { name: 'call-api', execute: callApi },
-      { name: 'execute-tools', execute: executeToolsFn },
-      { name: 'emit-response', execute: emitResponse },
-    ],
-    metadata: { version: '1.1.0', type: 'anchor-inner-loop-legacy' },
-  };
-}
-
 export default anchorInnerLoop;
