@@ -293,6 +293,7 @@ export type AgentEventType =
   | 'checkpoint_created'
   | 'efsm_progress'
   | 'verifier_decision'
+  | 'verifier_report'
   | 'last_state_loaded'
   | 'rag_retrieval';
 

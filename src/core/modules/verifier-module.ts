@@ -1,16 +1,22 @@
 /**
- * 状态验证模块（理念 15：状态验证）
+ * 状态验证模块（legacy 兼容层）
  *
- * 在每个锚点进入并执行 transition.action 后，对 AnchorContext 进行状态验证。
- * 如果验证失败，driveEFSM 会回退到上一快照并触发备用路径（理念 6）。
+ * 【状态】spec execution-record-review 引入 ExecutionReviewerModule 替代本模块。
+ * 本模块保留为 **legacy 兼容层**，旧调用代码无需修改即可继续工作：
+ * - register(): 注册到内部 Map（独立维护，不与 ExecutionReviewer 共享）
+ * - get()/list(): 读取内部 Map
+ * - verify(): 优先委托 ExecutionReviewer（若已注册），否则降级为本地旧实现
  *
- * 设计：
+ * 【迁移路径】新代码应使用 ExecutionReviewerModule 获取 VerifierReport 多维结构化报告。
+ *
+ * 设计（保留）：
  * - 内置验证器：output_exists / output_non_empty / output_type_match / file_exists / file_is_valid
  * - 支持通过 register() 动态注册自定义验证器
  * - transition.verifiers 是字符串数组，按名称引用验证器
  * - verify() 依次执行所有验证器，任一失败即返回失败结果
  *
  * @module core/modules/verifier-module
+ * @deprecated 推荐使用 ExecutionReviewerModule（spec execution-record-review）
  */
 
 import type { IModule, ModuleContext } from '../module-registry.js';
@@ -67,6 +73,11 @@ export class VerifierModule implements IModule {
    * 依次执行 transition.verifiers 中引用的所有验证器
    * 任一失败即返回，不继续执行后续验证器
    *
+   * 优先委托 ExecutionReviewerModule（spec execution-record-review）：
+   * - 若 ExecutionReviewerModule 已注册且 PathExecutionRecorder 有 record，
+   *   则调用 reviewer.review() 获取 VerifierReport，按 overall 决策
+   * - 否则降级为本地旧实现（保持向后兼容）
+   *
    * @param verifierNames 验证器名称列表（来自 transition.verifiers）
    * @param anchorCtx 当前锚点上下文
    * @returns 验证结果
@@ -77,6 +88,19 @@ export class VerifierModule implements IModule {
   ): Promise<VerifierResult> {
     if (verifierNames.length === 0) {
       return { valid: true };
+    }
+
+    // 规格 execution-record-review：优先委托 ExecutionReviewer
+    // 委托条件：ExecutionReviewer 已注册 + recorder 有 record
+    const reviewer = this.ctx?.getModule('execution-reviewer') as unknown as {
+      verify?: (names: string[], ctx: AnchorContext) => Promise<VerifierResult>;
+    } | undefined;
+    if (reviewer && typeof reviewer.verify === 'function') {
+      try {
+        return await reviewer.verify(verifierNames, anchorCtx);
+      } catch {
+        // 委托失败时降级为本地实现
+      }
     }
 
     for (const name of verifierNames) {

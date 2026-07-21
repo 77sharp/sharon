@@ -53,6 +53,8 @@ import { ToolRegistrarModule } from './modules/tool-registrar-module.js';
 import { StanceModule } from './modules/stance-module.js';
 import { VerifierModule } from './modules/verifier-module.js';
 import { EntityManagerModule } from './modules/entity-manager-module.js';
+import { PathExecutionRecorderModule } from './modules/path-execution-recorder-module.js';
+import { ExecutionReviewerModule } from './modules/execution-reviewer-module.js';
 import { driveEFSM } from '../../workflow/engine/efsm-driver.js';
 
 /**
@@ -172,6 +174,10 @@ export class WorkflowEngine {
     registry.register(new MemoryModule());
     registry.register(new CompactionModule());
     registry.register(new EntityManagerModule());
+    // spec execution-record-review：路径执行录制器 + 结构化审查器
+    // 顺序：recorder 依赖 module-registry / ctx；reviewer 依赖 llm / recorder
+    registry.register(new PathExecutionRecorderModule());
+    registry.register(new ExecutionReviewerModule());
 
     return registry;
   }
@@ -815,6 +821,10 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     const session = this.getModule<SessionModule>('session');
     const sessionId = session?.getManager().id || randomUUID();
 
+    // 规格 execution-record-review：开始新会话 → 重置 recorder
+    const recorder = this.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+    recorder?.startSession(sessionId);
+
     // 展示：收到新任务
     showPhase('start', '收到用户任务', 'WorkflowEngine.runAnchorChain 开始执行 6 步子规划流程', [
       `用户消息: "${userMessage.length > 80 ? userMessage.slice(0, 77) + '...' : userMessage}"`,
@@ -1372,8 +1382,29 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             return null;
           }
         },
-        // 理念 15：注入状态验证器
+        // 规格 execution-record-review：优先使用 ExecutionReviewer 结构化审查；
+        // 旧 VerifierModule 保留为兼容层。当 ExecutionReviewer 不可用时回退到旧 VerifierModule。
         verifyAnchor: async (verifierNames, anchorCtx) => {
+          const reviewer = this.getModule<ExecutionReviewerModule>('execution-reviewer');
+          const recorder = this.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+          // 优先调用 ExecutionReviewer
+          if (reviewer && recorder) {
+            const lastRecord = recorder.getLastRecord();
+            if (lastRecord) {
+              const { deriveAnchorRequirement } = await import('./anchor/execution-types.js');
+              const requirement = deriveAnchorRequirement(anchorCtx.anchor);
+              const report = await reviewer.review(lastRecord, requirement);
+              // 根据 suggestedAction + overall 决策（兼容 driveEFSM 期望的 { valid, reason } 格式）
+              if (report.overall === 'fail') {
+                return {
+                  valid: false,
+                  reason: `${report.summary} (suggestedAction=${report.suggestedAction})`,
+                };
+              }
+              return { valid: true };
+            }
+          }
+          // 回退到旧 VerifierModule
           const verifierModule = this.getModule<VerifierModule>('verifier');
           if (!verifierModule) {
             return { valid: true }; // 无验证模块时跳过
@@ -1472,6 +1503,15 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       '✓ LlmModule / ContextBuilderModule / AnchorContextImpl 等通用模块协同工作',
       '✓ 整个工作流由 WorkflowEngine 主体编排',
     ]);
+
+    // 规格 execution-record-review：recorder 落盘到 .sharon/executions/
+    if (recorder && this.config.workspaceDir) {
+      try {
+        await recorder.flushToDisk(this.config.workspaceDir);
+      } catch {
+        // 落盘失败不影响主流程
+      }
+    }
 
     return {
       finalOutput,

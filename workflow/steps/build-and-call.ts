@@ -19,17 +19,50 @@
  */
 
 import type { WorkflowContext, StepResult } from '../types.js';
-import type { Tool } from '../../src/types/api.js';
+import type { Tool, ChatCompletionResponse } from '../../src/types/api.js';
 import type {
   PromptModule, MemoryModule, SkillModule,
   CompactionModule, ApiModule, SessionModule, ToolModule,
 } from '../../src/core/module-registry.js';
 import type { ContextBuilderModule } from '../../src/core/modules/context-builder-module.js';
 import type { DataEntity, Transition } from '../../src/core/anchor/types.js';
+import type { PathExecutionRecorderModule } from '../../src/core/modules/path-execution-recorder-module.js';
+import {
+  buildExchange,
+  buildStructuredInput,
+} from '../../src/core/anchor/llm-exchange-wrapper.js';
 import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
 
 /** 内禀能力名（不是真实工具，路径上的"自身能力"） */
 const INTRINSIC_CAPS = new Set(['generate_final_output']);
+
+/**
+ * 规格 execution-record-review：将 LLM 响应包装为 StructuredLLMExchange 并推入 recorder
+ * - 若 ctx.executionRecord 未设置（无 recorder 接入），静默跳过
+ * - 通过 round 计数器确保每轮 LLM 调用都有一条独立记录
+ */
+function recordLLMCall(
+  ctx: WorkflowContext,
+  response: ChatCompletionResponse,
+  startTimestamp: number,
+  expectedOutputType: string,
+  tools: Tool[],
+): void {
+  const recorder = ctx.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+  if (!recorder || !ctx.executionRecord) return;
+
+  const round = ctx.executionRecord.llmExchanges.length + 1;
+  const input = buildStructuredInput({
+    round,
+    messages: ctx.messages,
+    tools,
+    systemPrompt: ctx.messages.find((m) => m.role === 'system')?.content || '',
+    expectedOutputType,
+    startTimestamp,
+  });
+  const exchange = buildExchange(round, input, response, startTimestamp);
+  recorder.recordLLMExchange(ctx, exchange);
+}
 
 /**
  * 阶段 1：构建提示词
@@ -196,10 +229,44 @@ async function callApiPhase(ctx: WorkflowContext): Promise<StepResult> {
     // 如果 availableTools 只包含内禀能力，保留所有真实工具
   }
 
+  const callStartTs = Date.now();
+  const expectedOutputType = ctx.transition?.outputEntity?.type || 'draft_output';
+
   if (ctx.isStreaming) {
     await callApiStreaming(ctx, client, model, maxTokens, temperature, tools, session);
+    // 规格 execution-record-review：流式调用构造合成 response 并记录到 recorder
+    const synthResponse: ChatCompletionResponse = {
+      id: `stream-${Date.now()}`,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: ctx.fullContent || ctx.assistantContent || '',
+          ...(ctx.toolCalls && ctx.toolCalls.length > 0 ? {
+            toolCalls: ctx.toolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function' as const,
+              function: { name: tc.function.name, arguments: tc.function.arguments },
+            })),
+          } : {}),
+        },
+        finishReason: ((['stop', 'tool_calls', 'length'] as const).includes(ctx.lastFinishReason as 'stop' | 'tool_calls' | 'length')
+          ? (ctx.lastFinishReason as 'stop' | 'tool_calls' | 'length')
+          : 'stop'),
+      }],
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    };
+    recordLLMCall(ctx, synthResponse, callStartTs, expectedOutputType, tools);
   } else {
-    await callApiNonStreaming(ctx, client, model, maxTokens, temperature, tools, session);
+    const response = await callApiNonStreaming(
+      ctx, client, model, maxTokens, temperature, tools, session,
+    );
+    if (response) {
+      recordLLMCall(ctx, response, callStartTs, expectedOutputType, tools);
+    }
   }
 
   return { action: 'continue' };
@@ -334,7 +401,7 @@ async function callApiNonStreaming(
   temperature: number,
   tools: Tool[],
   session: SessionModule,
-): Promise<void> {
+): Promise<ChatCompletionResponse | null> {
   const response = await client.chat({
     messages: ctx.messages,
     model,
@@ -407,6 +474,8 @@ async function callApiNonStreaming(
       ctx.anchorContext.setOutput(draftOutput);
     }
   }
+  // 规格 execution-record-review：返回 response 供调用方记录到 recorder
+  return response;
 }
 
 /**

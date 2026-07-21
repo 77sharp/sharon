@@ -19,6 +19,7 @@
 
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { SessionModule } from '../../src/core/module-registry.js';
+import type { PathExecutionRecorderModule } from '../../src/core/modules/path-execution-recorder-module.js';
 import { createUserMessage } from '../../src/core/session-manager.js';
 import type { SessionMessage } from '../../src/types/agent.js';
 import { randomUUID } from 'node:crypto';
@@ -72,6 +73,24 @@ export async function captureInput(ctx: WorkflowContext): Promise<StepResult> {
     currentStepIndex: ctx.executionLog.length - 1,
     totalSteps: ctx.executionLog.length,
   });
+
+  // 规格 execution-record-review：capture-input 是 anchorInnerLoop 第 1 步，
+  // 在此 beginTransition 创建 PathExecutionRecord（供后续 build-and-call / execute-tools 共享）
+  const recorder = ctx.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+  if (recorder && ctx.anchorContext && ctx.transition) {
+    recorder.beginTransition(ctx, ctx.transition, ctx.anchorContext);
+    // 记录 userEntity 实体变更（spec Task 6.2）
+    if (ctx.anchorContext.userEntity) {
+      recorder.recordEntityChange(ctx, {
+        entityId: ctx.anchorContext.userEntity.id,
+        entityType: 'user_input',
+        changeType: 'created',
+        source: { anchorId: ctx.anchorContext.anchor.id, llm: false },
+        summary: ctx.anchorContext.userEntity.summary || 'User input',
+        timestamp: Date.now(),
+      });
+    }
+  }
 
   return { action: 'continue' };
 }

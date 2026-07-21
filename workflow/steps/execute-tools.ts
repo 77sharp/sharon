@@ -11,6 +11,8 @@ import type { WorkflowContext, StepResult } from '../types.js';
 import type { ExecutionCheckpoint } from '../../src/core/anchor/types.js';
 import type { ToolModule, SkillModule, SessionModule } from '../../src/core/module-registry.js';
 import type { ToolRegistrarModule, ToolRegistrationRequest } from '../../src/core/modules/tool-registrar-module.js';
+import type { PathExecutionRecorderModule } from '../../src/core/modules/path-execution-recorder-module.js';
+import type { ToolExecutionRecord } from '../../src/core/anchor/execution-types.js';
 import { createToolResultMessage } from '../../src/core/session-manager.js';
 import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
 import { randomUUID, createHash } from 'node:crypto';
@@ -403,6 +405,22 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
         currentStepIndex: ctx.executionLog.length - 1,
         totalSteps: ctx.executionLog.length,
       });
+
+      // 规格 execution-record-review：记录工具执行到 PathExecutionRecorder
+      const recorder = ctx.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+      if (recorder && ctx.executionRecord) {
+        const toolRec: ToolExecutionRecord = {
+          toolName: tc.function.name,
+          arguments: args,
+          success: result.success,
+          result: result.success ? result.data : undefined,
+          error: result.success ? undefined : (result.error || 'unknown'),
+          durationMs: toolEndTs - toolStartTs,
+          roundIndex: ctx.roundCount,
+          timestamp: toolEndTs,
+        };
+        recorder.recordToolExecution(ctx, toolRec);
+      }
 
       // 记录到历史（用于后续去重）
       recordToolCall(ctx, tc.function.name, args, resultStr);

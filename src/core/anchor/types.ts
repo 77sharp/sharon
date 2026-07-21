@@ -260,7 +260,13 @@ export interface AnchorContext {
   addEntity(entity: DataEntity): void;
 }
 
-/** 状态转换（理念 14：Transition 为执行体容器，承载所有任务操作；路径拥有输入和输出实体） */
+/**
+ * 状态转换（理念 14：Transition 为执行体容器，承载所有任务操作；路径拥有输入和输出实体）
+ *
+ * 【执行记录扩展】（spec：execution-record-review）
+ * - recording 字段为可选，控制 PathExecutionRecorder 的行为
+ * - 不设置时 recorder 使用默认（retainFullContent=true, autoFlushThreshold=5, enableRefusalDetection=true）
+ */
 export interface Transition {
   /** 源锚点 */
   from: string;
@@ -284,6 +290,11 @@ export interface Transition {
   maxRounds: number;
   /** 输出验证器列表（理念 15：按名称引用 VerifierModule 中注册的验证器） */
   verifiers: string[];
+  /**
+   * 执行录制配置（spec execution-record-review）
+   * 由 PathExecutionRecorderModule 读取，控制本 transition 的录制行为
+   */
+  recording?: import('./execution-types.js').TransitionRecordingConfig;
 }
 
 /**

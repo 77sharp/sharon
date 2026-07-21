@@ -21,6 +21,7 @@
 
 import type { WorkflowContext, StepResult } from '../types.js';
 import type { StanceModule } from '../../src/core/modules/stance-module.js';
+import type { PathExecutionRecorderModule } from '../../src/core/modules/path-execution-recorder-module.js';
 import { createDataEntity } from '../../src/core/anchor/anchor-context.js';
 
 export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
@@ -125,6 +126,25 @@ export async function emitAndStance(ctx: WorkflowContext): Promise<StepResult> {
     currentStepIndex: ctx.executionLog.length - 1,
     totalSteps: ctx.executionLog.length,
   });
+
+  // 规格 execution-record-review：emit-and-stance 是 anchorInnerLoop 最后一步，
+  // 在此 finalize transition（计算 metrics 并推入 recorder 缓存）
+  const recorder = ctx.getModule<PathExecutionRecorderModule>('path-execution-recorder');
+  if (recorder) {
+    // 记录 final_output 实体变更（spec Task 6.5）
+    const finalOutput = ctx.anchorContext.getOutput();
+    if (finalOutput) {
+      recorder.recordEntityChange(ctx, {
+        entityId: finalOutput.id,
+        entityType: finalOutput.type,
+        changeType: 'created',
+        source: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+        summary: finalOutput.summary || `Output: ${typeof finalOutput.content === 'string' ? finalOutput.content.slice(0, 100) : '(non-string)'}`,
+        timestamp: Date.now(),
+      });
+    }
+    recorder.finalizeTransition(ctx);
+  }
 
   return { action: 'break' };
 }

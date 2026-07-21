@@ -166,6 +166,20 @@ export interface WorkflowContext {
   };
 
   // ======================================================================
+  // spec execution-record-review：执行记录字段
+  // ======================================================================
+
+  /**
+   * 当前 transition 的执行记录（spec execution-record-review）
+   * 由 PathExecutionRecorderModule 在 anchorInnerLoop 4 步流程中填充。
+   * 下游步骤（build-and-call / execute-tools / emit-and-stance）将其 output
+   * 追加到当前 transition 的 record。
+   * - 初始为 undefined，进入 anchorInnerLoop 时由 recorder 创建
+   * - 步骤间通过 ctx.executionRecord 共享当前 record 引用
+   */
+  executionRecord?: import('../src/core/anchor/execution-types.js').PathExecutionRecord;
+
+  // ======================================================================
   // 类型化回调字段（原 metadata 弱类型字段）
   // ======================================================================
 
