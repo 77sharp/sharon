@@ -53,6 +53,8 @@ export { WorkflowEngine } from './core/workflow-engine.js';
 export { LlmModule } from './core/modules/llm-module.js';
 export type { LlmRequest, LlmChunk } from './core/modules/llm-module.js';
 export { EntityModule } from './core/modules/entity-module.js';
+export { EntityManagerModule } from './core/modules/entity-manager-module.js';
+export type { EntitySearchResult, EntityManagerTaskContext } from './core/modules/entity-manager-module.js';
 export { ContextBuilderModule, entityToMessage } from './core/modules/context-builder-module.js';
 
 /** 终端用户界面 - 命令行交互界面 */

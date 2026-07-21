@@ -52,6 +52,7 @@ import { SnapshotModule } from './modules/snapshot-module.js';
 import { ToolRegistrarModule } from './modules/tool-registrar-module.js';
 import { StanceModule } from './modules/stance-module.js';
 import { VerifierModule } from './modules/verifier-module.js';
+import { EntityManagerModule } from './modules/entity-manager-module.js';
 import { driveEFSM } from '../../workflow/engine/efsm-driver.js';
 
 /**
@@ -170,6 +171,7 @@ export class WorkflowEngine {
     registry.register(new SkillModule());
     registry.register(new MemoryModule());
     registry.register(new CompactionModule());
+    registry.register(new EntityManagerModule());
 
     return registry;
   }
@@ -887,6 +889,33 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       || goalEntities[0]
       || fallbackFinalOutputEntity;
 
+    // 理念 11：在路线规划前用实体管理器补充语义相关实体
+    // 路线规划器只能做类型级匹配，enrichStartEntities 用 RAG-lite 检索
+    // 发现语义相关但类型不同的实体，补充到起始实体集合中
+    {
+      const entityManager = this.registry.get<EntityManagerModule>('entity-manager');
+      if (entityManager) {
+        try {
+          const beforeCount = startEntities.length;
+          const enriched = await entityManager.enrichStartEntities(
+            userMessage,
+            startEntities,
+            repository,
+          );
+          if (enriched.length > beforeCount) {
+            // 用 enriched 替换 startEntities（变量是 const，用 splice 原地修改）
+            startEntities.splice(0, startEntities.length, ...enriched);
+            showConcept(11, 'progress', [
+              `RAG-lite 检索补充 ${enriched.length - beforeCount} 个语义相关实体`,
+              `起始实体: ${startEntities.map((e) => e.type).join(', ')}`,
+            ]);
+          }
+        } catch {
+          // RAG 检索失败不影响主流程
+        }
+      }
+    }
+
     // EFSM 规划（理念 1、3）
     const plannerModule = this.getModule<AnchorPlannerModule>('anchor-planner');
     if (!plannerModule) throw new Error('AnchorPlannerModule not available');
@@ -1397,6 +1426,35 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         await this.persistSystemState(systemState);
       } catch {
         // 状态持久化失败不影响主流程
+      }
+    }
+
+    // 理念 11：实体管理器清理低价值实体（长期任务中累积的无用实体）
+    // 在 lastSystemState 持久化之后执行，确保受保护的实体不会被清理
+    {
+      const entityManager = this.registry.get<EntityManagerModule>('entity-manager');
+      if (entityManager && startEntities.length > 0 && goalEntities.length > 0) {
+        try {
+          const startTypes = new Set(startEntities.map((e) => e.type));
+          const goalTypes = new Set(goalEntities.map((e) => e.type));
+          // lastSystemState 中的实体 ID 受保护，不会被清理
+          const protectedIds = this.lastSystemState
+            ? new Set(this.lastSystemState.entities.map((e) => e.id))
+            : undefined;
+          const evictedCount = await entityManager.evictIrrelevant(
+            { startTypes, goalTypes, taskDescription: userMessage },
+            repository,
+            protectedIds,
+          );
+          if (evictedCount > 0) {
+            showConcept(11, 'done', [
+              `实体管理器归档 ${evictedCount} 个低价值实体`,
+              '→ 非破坏性归档到 _archive/ 目录',
+            ]);
+          }
+        } catch {
+          // 实体清理失败不影响主流程
+        }
       }
     }
 

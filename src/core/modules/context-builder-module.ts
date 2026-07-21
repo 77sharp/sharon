@@ -14,6 +14,8 @@ import type { Message } from '../../types/api.js';
 import type { Anchor, Transition, DataEntity } from '../anchor/types.js';
 import { ImportanceScorer } from '../anchor/importance-scorer.js';
 import { emitExtensionEvent } from '../flow-display.js';
+import type { EntityModule } from './entity-module.js';
+import type { EntityManagerModule } from './entity-manager-module.js';
 
 /** 数据实体 → API 消息映射 */
 export function entityToMessage(entity: DataEntity): Message | undefined {
@@ -188,8 +190,52 @@ export class ContextBuilderModule implements IModule {
     // Part II Task 17 集成：从 transition.inputEntity / outputEntity 构造 taskContext，
     // 让"当前 anchor 任务"相关的实体评分更高（×1.5），
     // 无关实体（×0.5）在 token 预算紧张时被优先裁剪。
+
+    // 理念 11：在评分前用 RAG-lite 检索语义相关实体补充到候选池
+    // 从 transition.outputEntity.description 或 promptTemplate 构建查询，
+    // 从实体仓库中检索相关但未被包含的实体
+    let enrichedEntities = entities;
+    {
+      const entityManager = this.ctx?.getModule<EntityManagerModule>('entity-manager');
+      const entityModule = this.ctx?.getModule<EntityModule>('entity');
+      if (entityManager && entityModule) {
+        try {
+          const query = transition.outputEntity?.description
+            || transition.promptTemplate
+            || '';
+          if (query.length > 2) {
+            const results = await entityManager.search(query, entityModule.getRepository(), 5);
+            if (results.length > 0) {
+              const existingIds = new Set(enrichedEntities.map((e) => e.id));
+              const additions: DataEntity[] = [];
+              for (const r of results) {
+                if (!existingIds.has(r.entity.id)) {
+                  additions.push(r.entity);
+                  existingIds.add(r.entity.id);
+                }
+              }
+              if (additions.length > 0) {
+                enrichedEntities = [...enrichedEntities, ...additions];
+                try {
+                  emitExtensionEvent('rag_retrieval', {
+                    query: query.slice(0, 100),
+                    retrieved: additions.map((e) => ({ id: e.id, type: e.type, summary: e.summary.slice(0, 50) })),
+                    count: additions.length,
+                  });
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+        } catch {
+          // RAG 检索失败不影响上下文构建
+        }
+      }
+    }
+
     const repoLike = {
-      findById: (id: string) => entities.find((e) => e.id === id),
+      findById: (id: string) => enrichedEntities.find((e) => e.id === id),
     };
     const taskContext = {
       startTypes: new Set<DataEntity['type']>(
@@ -199,7 +245,7 @@ export class ContextBuilderModule implements IModule {
         transition.outputEntity ? [transition.outputEntity.type] : [],
       ),
     };
-    const scored = this.scorer.scoreAll(entities, repoLike, taskContext);
+    const scored = this.scorer.scoreAll(enrichedEntities, repoLike, taskContext);
     const sorted = this.scorer.sortByImportance(scored);
 
     // 5. 在 token 预算内组装消息

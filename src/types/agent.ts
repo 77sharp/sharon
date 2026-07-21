@@ -293,7 +293,8 @@ export type AgentEventType =
   | 'checkpoint_created'
   | 'efsm_progress'
   | 'verifier_decision'
-  | 'last_state_loaded';
+  | 'last_state_loaded'
+  | 'rag_retrieval';
 
 export interface StreamDeltaEventData {
   text: string;
