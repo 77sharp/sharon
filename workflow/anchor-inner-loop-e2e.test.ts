@@ -284,7 +284,7 @@ describe('端到端：节点生成 + 路径执行 + 结构化审查', () => {
     expect(entityCheck?.status).toBe('pass');
   });
 
-  it('场景 2：反问式回答 → reviewer 检测 llm_reliability fail', async () => {
+  it('场景 2：反问式回答 → LLM 主导审查 llm_reliability fail', async () => {
     const { anchor, transition } = makeTransitionChain();
     const actx = makeAnchorContext(anchor);
     const ctx = makeE2EContext({
@@ -304,10 +304,33 @@ describe('端到端：节点生成 + 路径执行 + 结构化审查', () => {
     expect(records.length).toBe(1);
     const record = records[0];
 
-    // LLM exchange 应检测到反问
-    const lastExchange = record.llmExchanges[record.llmExchanges.length - 1];
-    expect(lastExchange.meta.refusalDetected).toBe(true);
-    expect(record.metrics.llmRefusalCount).toBeGreaterThanOrEqual(1);
+    // 反问检测已迁移：旧 REFUSAL_PATTERNS 正则已移除，detectRefusal 默认返回 false。
+    // 反问/答非所问的判定全部交给 LLM 主导审查（llm_reliability 维度）。
+    // 此处不再断言 refusalDetected=true（spec eliminate-string-hardcoding Task 4）。
+
+    // 注入 mock LLM 模拟主模型判定：反问式回答 → llm_reliability fail
+    const mockLlm = {
+      name: 'llm',
+      extract: async () => ({
+        execution_quality: { status: 'pass', score: 0.8, evidence: 'ok' },
+        llm_reliability: { status: 'fail', score: 0.1, evidence: '反问式回答，未实质回答用户问题' },
+        tool_success: { status: 'skip', score: 1.0, evidence: 'no tools' },
+        entity_completeness: { status: 'pass', score: 0.5, evidence: 'entity produced but off-topic' },
+        overall: 'fail',
+        confidence: 0.3,
+        suggestedAction: 'replan',
+      }),
+    } as unknown as IModule;
+    const llmRegistry = new Map<string, IModule>();
+    llmRegistry.set(recorder.name, recorder);
+    llmRegistry.set(reviewer.name, reviewer);
+    llmRegistry.set(mockLlm.name, mockLlm);
+    const llmModuleContext: ModuleContext = {
+      getModule: <T extends IModule>(name: string): T | undefined => llmRegistry.get(name) as T | undefined,
+      hasModule: (name: string) => llmRegistry.has(name),
+      config: { workspaceDir: '/tmp' },
+    };
+    await reviewer.initialize(llmModuleContext);
 
     // reviewer 报告应 fail
     const requirement = deriveAnchorRequirement(anchor);
@@ -360,5 +383,85 @@ describe('端到端：节点生成 + 路径执行 + 结构化审查', () => {
     const report = await reviewer.review(record, requirement);
     const toolCheck = report.dimensionalChecks.find((c) => c.dimension === 'tool_success');
     expect(toolCheck?.status).toBe('pass');
+  });
+
+  it('场景 4：LLM 调用 generate_final_output → 提取 output 作为最终回复 + 不 loop（spec fix-double-response）', async () => {
+    const { anchor, transition } = makeTransitionChain();
+    const actx = makeAnchorContext(anchor);
+    const finalText = '你好！很高兴见到你。';
+    const ctx = makeE2EContext({
+      apiResponses: [
+        // LLM 唯一一次响应：调用内禀能力 generate_final_output
+        {
+          toolCalls: [{
+            id: 'tc-intrinsic',
+            type: 'function',
+            function: { name: 'generate_final_output', arguments: JSON.stringify({ output: finalText }) },
+          }],
+          finishReason: 'tool_calls',
+        },
+        // 如果 execute-tools 错误地 loop 回 build-and-call，会再调一次 LLM，
+        // 这个 sentinel 永远不应该被读取。
+        {
+          content: 'ERROR: inner loop should NOT have looped back to build-and-call',
+          finishReason: 'stop',
+        },
+      ],
+      recorder,
+      reviewer,
+      actx,
+      transition,
+    });
+
+    const executor = new StepExecutor();
+    await executor.execute(anchorInnerLoop, ctx);
+
+    // === 验证 1：inner loop 只调 LLM 一次（第二次 sentinel 不应被消费）===
+    // 既然 toolCalls 的 api.getClient().chat 调用计数是 mock 可观察的，
+    // 这里通过 ctx.finalResponse 验证。
+    expect(ctx.finalResponse).toBe(finalText);
+
+    // === 验证 2：anchorContext.output 存在且 content = finalText ===
+    const output = actx.getOutput();
+    expect(output).toBeDefined();
+    expect(typeof output?.content).toBe('string');
+    expect(output?.content).toBe(finalText);
+
+    // === 验证 3：没有多余的工具执行记录（generate_final_output 不应被记为 tool execution）===
+    const records = recorder.getRecords();
+    expect(records.length).toBeGreaterThanOrEqual(1);
+    const lastRecord = records[records.length - 1];
+    const toolExecutions = lastRecord.toolExecutions.filter((t) => t.toolName === 'generate_final_output');
+    expect(toolExecutions).toHaveLength(0);
+  });
+
+  it('场景 4b：XML 格式 generate_final_output（local LLM 伪造）→ 同样提取 output + 不 loop', async () => {
+    const { anchor, transition } = makeTransitionChain();
+    const actx = makeAnchorContext(anchor);
+    const finalText = '你好～';
+    const xmlPayload = `<function=generate_final_output>\n  <parameter=output>${finalText}</parameter>\n</function>`;
+    const ctx = makeE2EContext({
+      apiResponses: [
+        // LLM 在 content 字段直接输出 XML 工具调用（结构化 tool_calls 为空）
+        {
+          content: xmlPayload,
+          finishReason: 'stop',
+        },
+        // sentinel：不应被消费
+        { content: 'ERROR: should not reach round 2', finishReason: 'stop' },
+      ],
+      recorder,
+      reviewer,
+      actx,
+      transition,
+    });
+
+    const executor = new StepExecutor();
+    await executor.execute(anchorInnerLoop, ctx);
+
+    // XML 格式的 generate_final_output 同样被识别为最终回复
+    expect(ctx.finalResponse).toBe(finalText);
+    const output = actx.getOutput();
+    expect(output?.content).toBe(finalText);
   });
 });

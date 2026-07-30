@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { ContextBuilderModule } from './context-builder-module.js';
+import { ContextBuilderModule, entityToMessage } from './context-builder-module.js';
 import type { Anchor, Transition, DataEntity } from '../anchor/types.js';
 import type { AgentTool } from '../../types/agent.js';
 
@@ -223,5 +223,120 @@ describe('ContextBuilderModule.buildForAnchor', () => {
       tokenBudget: 1000,
     });
     expect(system).not.toContain('# Task Progress');
+  });
+});
+
+// === spec fix-user-input-cumulative：跳过 stale user_input ===
+describe('entityToMessage (spec fix-user-input-cumulative)', () => {
+  function makeUserInput(id: string, content: string, stale?: boolean): DataEntity {
+    const e = makeEntity(id, 'user_input', content);
+    if (stale !== undefined) e.stale = stale;
+    return e;
+  }
+
+  it('stale user_input 单独传入时返回 undefined', () => {
+    const stale = makeUserInput('u1', '旧输入', true);
+    expect(entityToMessage(stale)).toBeUndefined();
+  });
+
+  it('新 user_input（无 stale 字段）正常返回 user 消息', () => {
+    const fresh = makeUserInput('u2', '新输入');
+    const msg = entityToMessage(fresh);
+    expect(msg).toBeDefined();
+    expect(msg).toEqual({ role: 'user', content: '新输入' });
+  });
+
+  it('混合 stale + 新 user_input 时仅保留新的', () => {
+    const stale = makeUserInput('u1', '旧输入', true);
+    const fresh = makeUserInput('u2', '新输入');
+    const staleMsg = entityToMessage(stale);
+    const freshMsg = entityToMessage(fresh);
+    expect(staleMsg).toBeUndefined();
+    expect(freshMsg).toEqual({ role: 'user', content: '新输入' });
+  });
+
+  // === spec fix-user-input-cumulative v2：user_entity / system_stance 不进 messages ===
+  it('user_entity 实体不转换为消息（避免 inputHistory 污染 LLM）', () => {
+    const userEntity = makeEntity('u_ent', 'user_entity', JSON.stringify({
+      profile: {},
+      lastInput: '最新输入',
+      inputHistory: [{ text: '旧输入1' }, { text: '旧输入2' }],
+      currentIntent: '聊天',
+    }));
+    expect(entityToMessage(userEntity)).toBeUndefined();
+  });
+
+  it('system_stance 实体不转换为消息（已通过 systemStance 注入 system prompt）', () => {
+    const stance = makeEntity('s', 'system_stance', JSON.stringify({ tone: 'friendly' }));
+    expect(entityToMessage(stance)).toBeUndefined();
+  });
+});
+
+describe('buildForAnchor: user_entity 当前状态注入 system prompt（spec fix-user-input-cumulative v2）', () => {
+  function makeUserEntity(lastInput: string, currentIntent: string, inputHistory: unknown[] = []): DataEntity {
+    return {
+      id: 'user_entity_1',
+      type: 'user_entity',
+      content: { profile: {}, lastInput, inputHistory, currentIntent, pendingQuestion: '' },
+      provenance: { anchorId: 'a1' },
+      verified: true,
+      dependencies: [],
+      createdAt: Date.now(),
+      summary: 'user entity',
+    };
+  }
+
+  it('user_entity 的 lastInput / currentIntent 注入 system prompt', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const ue = makeUserEntity('我想和你一起喝茶', '邀请一起喝茶');
+    const { system } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [ue],
+      tokenBudget: 1000,
+    });
+    expect(system).toContain('# User State');
+    expect(system).toContain('Latest user input: 我想和你一起喝茶');
+    expect(system).toContain('Current intent: 邀请一起喝茶');
+  });
+
+  it('user_entity 的 inputHistory 不会出现在 system prompt 中（避免历史污染）', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const ue = makeUserEntity('最新问题', '意图A', [
+      { text: '你好' },
+      { text: '你叫什么' },
+    ]);
+    const { system } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [ue],
+      tokenBudget: 1000,
+    });
+    expect(system).not.toContain('你好');
+    expect(system).not.toContain('你叫什么');
+    expect(system).not.toContain('inputHistory');
+  });
+
+  it('buildForAnchor: 含 user_entity 时，messages 不含 user_entity 内容（只含其他实体）', async () => {
+    const mod = makeModule();
+    const anchor = makeAnchor();
+    const transition = makeTransition();
+    const ue = makeUserEntity('最新', '意图', [{ text: '旧' }]);
+    const userInput = makeEntity('ui', 'user_input', '当前问题');
+    const { messages } = await mod.buildForAnchor({
+      transition,
+      anchor,
+      entities: [ue, userInput],
+      tokenBudget: 1000,
+    });
+    // user_input 应转 user 消息
+    expect(messages.some((m) => m.role === 'user' && m.content === '当前问题')).toBe(true);
+    // user_entity 整体不应被转成消息
+    const anyEntityLeak = messages.some((m) => typeof m.content === 'string' && m.content.includes('inputHistory'));
+    expect(anyEntityLeak).toBe(false);
   });
 });

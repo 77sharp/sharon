@@ -16,10 +16,12 @@
 
 import { randomUUID } from 'node:crypto';
 import type { IModule, ModuleContext } from '../module-registry.js';
-import type {
-  PlanningLLM,
-  ToolRegistryLike,
-  ToolDescription,
+import {
+  AnchorPlanner,
+  type MultiEntityPlanResult,
+  type PlanningLLM,
+  type ToolRegistryLike,
+  type ToolDescription,
 } from '../anchor/anchor-planner.js';
 import { RoutePlanner } from '../anchor/route-planner.js';
 import { AnchorRoutePlanner } from '../anchor/anchor-route-planner.js';
@@ -173,6 +175,206 @@ export class AnchorPlannerModule implements IModule {
     pc.segmentTracker.current = 0; // 同步 segmentTracker
     const anchorEntries = await this.planRecursive(start, goal, 0, pc);
     return this.assembleEFSM(anchorEntries, goal, pc.tools);
+  }
+
+  /**
+   * 多实体规划（理念 9 治本：基于 StateDiff 拆 3 维差异独立规划）
+   *
+   * 与 plan() 的关键区别：
+   * - plan()：单对实体 (start, goal) 走递归二分
+   * - planMultiEntity()：多实体集合，调用底层 AnchorPlanner.planMultiEntity，
+   *   用 computeStateDiff 拆 3 维（additions / modifications / removals），
+   *   每个维度独立匹配工具，输出完整 EFSM
+   *
+   * 流程：
+   * 1. 构造 AnchorPlanner（共享 llm + tools）
+   * 2. 调用 planMultiEntity 拿到 Anchor[] 和 uncovered 报告
+   * 3. 把 Anchor[] 转 AnchorEntry[]，用 assembleEFSM 包装
+   *
+   * @param startEntities 0a 起始实体列表（含 user_input / user_entity / system_stance 等）
+   * @param goalEntities 0b 目标实体列表（含 draft_output / expected_user_entity 等）
+   * @returns MultiEntityPlanResult（含 EFSM、StateDiff、uncovered）
+   */
+  async planMultiEntity(
+    startEntities: DataEntity[],
+    goalEntities: DataEntity[],
+    failureReason?: string,
+  ): Promise<{ efsm: EFSMDefinition; planResult: MultiEntityPlanResult }> {
+    const pc = this.buildPlanningContext(failureReason);
+    pc.segmentCount = 0;
+    pc.segmentTracker.current = 0;
+
+    // 构造底层 AnchorPlanner（共享 llm + tools + routePlanner）
+    const anchorPlanner = new AnchorPlanner(
+      { getAll: () => pc.tools },
+      pc.llm,
+      { routePlanner: pc.routePlanner, maxDepth: this.maxDepth },
+    );
+
+    // 调底层 planMultiEntity
+    const planResult = await anchorPlanner.planMultiEntity(startEntities, goalEntities);
+
+    // v1.4 Part III：multi-entity 路径的"规划中"事件（深度 0）
+    // 让 Dashboard 规划树在多实体拆分阶段也能看到实时事件
+    // 注意：fallback 到 plan() 时 plan() 会自己 emit depth=0，这里不能重复
+    if (planResult.anchors.length > 0) {
+      const mainGoalPreview = this.pickMainGoalEntity(goalEntities);
+      this.emitPlanningStep({
+        depth: 0,
+        start: { type: startEntities[0]?.type ?? 'user_input', summary: this.entityLabel(startEntities[0]) },
+        goal: { type: mainGoalPreview.type, summary: this.entityLabel(mainGoalPreview) },
+        route: { direct: false, matchedTools: [] },
+        middleSuggestion: null,
+        decision: 'recurse',
+      });
+    }
+
+    // 把 Anchor[] 转为 AnchorEntry[]，供 assembleEFSM 包装
+    const anchorEntries: AnchorEntry[] = planResult.anchors.map((anchor, idx) => {
+      // 工具名从 anchor.name 提取（planMultiEntity 把工具名编码到 name 里：[tool1,tool2]）
+      // 或直接从 anchor.tools 取
+      const tools = (anchor as { tools?: string[] }).tools ?? [];
+      // 第一个 inputReq 来自 anchor.inputEntities[0]
+      const firstInput = anchor.inputEntities[0];
+      const inputReq: EntityRequirement = firstInput ?? {
+        type: 'user_input',
+        mustExist: true,
+        description: 'start state',
+      };
+      // outputReq 推导：从 anchor.name 中提取 goal 描述（"startLabel -> goalLabel"）
+      // 或者用 planResult.stateDiffResult 找到对应的 modification/addition
+      const outputReq = this.deriveOutputReq(anchor, planResult, idx);
+
+      // v1.4 Part III：每个 anchor segment 也 emit 一个 planning_step（深度 1 的叶节点）
+      // 让 Dashboard 规划树在多实体拆分后能展示每个 segment
+      this.emitPlanningStep({
+        depth: 1,
+        start: { type: inputReq.type, summary: inputReq.description || inputReq.type },
+        goal: { type: outputReq.type, summary: outputReq.description || outputReq.type },
+        route: { direct: true, matchedTools: tools },
+        middleSuggestion: null,
+        decision: 'direct',
+      });
+
+      return {
+        anchor,
+        tools,
+        inputReq,
+        outputReq,
+      };
+    });
+
+    // 选主 goal：draft_output 优先，否则 expected_user_entity，最后回退 final_output
+    const mainGoal = this.pickMainGoalEntity(goalEntities);
+
+    // 如果没有 anchor（unchanged 全部），回退到 plan() 单对
+    if (anchorEntries.length === 0) {
+      // 起始实体 + 主 goal 单对 plan
+      const start = startEntities[0] ?? mainGoal;
+      try {
+        const efsm = await this.plan(start, mainGoal, failureReason);
+        return { efsm, planResult };
+      } catch (err) {
+        // plan() 失败（无 intrinsic fallback + 无工具匹配）：
+        // 构造一个最小 EFSM（仅起始锚点 + goal 锚点）让上层不至于崩溃
+        const efsm = this.buildMinimalEFSM(start, mainGoal);
+        return { efsm, planResult };
+      }
+    }
+
+    const efsm = this.assembleEFSM(anchorEntries, mainGoal, pc.tools);
+    return { efsm, planResult };
+  }
+
+  /**
+   * 从 Anchor + planResult 推导 outputReq
+   * 优先用 planResult 中匹配的 modification/addition 实体的内容
+   */
+  private deriveOutputReq(
+    anchor: Anchor,
+    planResult: MultiEntityPlanResult,
+    _idx: number,
+  ): EntityRequirement {
+    // 从 anchor.name 提取 goal 描述
+    const nameMatch = anchor.name.match(/->\s*(.+?)(?:\s*\[|$)/);
+    const goalDescription = nameMatch?.[1]?.trim() ?? anchor.name;
+    // 找到 StateDiff 中对应这个 anchor 的实体
+    const allChanged = [
+      ...planResult.stateDiffResult.stateDiff.modifications.map((m) => m.after),
+      ...planResult.stateDiffResult.stateDiff.additions,
+    ];
+    const matched = allChanged.find(
+      (e) => e.summary === goalDescription || e.type === goalDescription,
+    );
+    return {
+      type: matched?.type ?? anchor.inputEntities[0]?.type ?? 'user_input',
+      mustExist: false,
+      description: matched?.summary ?? goalDescription,
+    };
+  }
+
+  /** 选主 goal 实体：draft_output > expected_user_entity > expected_system_stance > 第一个 */
+  private pickMainGoalEntity(goalEntities: DataEntity[]): DataEntity {
+    return (
+      goalEntities.find((e) => e.type === 'draft_output') ??
+      goalEntities.find((e) => e.type === 'expected_user_entity') ??
+      goalEntities.find((e) => e.type === 'expected_system_stance') ??
+      goalEntities[0] ?? {
+        id: `goal_fallback_${randomUUID().slice(0, 8)}`,
+        type: 'final_output' as const,
+        content: '',
+        provenance: { anchorId: 'planMultiEntity-fallback', llm: false },
+        verified: false,
+        dependencies: [],
+        createdAt: Date.now(),
+        summary: 'final_output',
+      }
+    );
+  }
+
+  /**
+   * 构造最小 EFSM：仅含起始锚点(1a) + goal 锚点(1b)，用占位 transition action。
+   * 当 plan() 和 planMultiEntity 底层都失败时（无工具/无 intrinsic 能力）使用，
+   * 保证上层拿到有效 EFSM（uncovered 信息保留在 planResult 中供决策）。
+   */
+  private buildMinimalEFSM(start: DataEntity, goal: DataEntity): EFSMDefinition {
+    const startAnchor: Anchor = {
+      id: `anchor_${randomUUID().slice(0, 8)}`,
+      name: `1a: ${this.entityLabel(start)}`,
+      inputEntities: [this.toRequirement(start)],
+    };
+    const goalAnchor: Anchor = {
+      id: `anchor_${randomUUID().slice(0, 8)}`,
+      name: `1b: ${this.entityLabel(goal)}`,
+      inputEntities: [this.toRequirement(goal)],
+    };
+    const startReq = this.toRequirement(start);
+    const goalReq = this.toRequirement(goal, false);
+    const placeholderAction = createPlaceholderTransitionAction();
+    const transition: Transition = {
+      from: startAnchor.id,
+      to: goalAnchor.id,
+      name: 'minimal-placeholder',
+      action: placeholderAction,
+      inputEntity: startReq,
+      outputEntity: goalReq,
+      promptTemplate: '',
+      availableTools: [],
+      maxRounds: 0,
+      verifiers: [],
+    };
+    return {
+      anchors: [startAnchor, goalAnchor],
+      transitions: [transition],
+      start: startAnchor.id,
+      goal: {
+        description: `Anchor "${goalAnchor.id}" produced output (${goal.type})`,
+        evaluate: (entities) =>
+          entities.some(
+            (e) => e.provenance?.anchorId === goalAnchor.id && e.type === 'draft_output',
+          ),
+      },
+    };
   }
 
   /**
@@ -347,7 +549,8 @@ export class AnchorPlannerModule implements IModule {
     }
 
     // 1. RoutePlanner 分析路径可达性（理念 11：提供工具匹配信息，不决定是否需要中间锚点）
-    const route = await pc.routePlanner.planRouteWithLLM([start], [goal], pc.tools);
+    //    spec structured-tool-matching：使用纯结构化 planRoute（已无 LLM 介入）
+    const route = await pc.routePlanner.planRoute([start], [goal], pc.tools);
 
     // 2. AnchorRoutePlanner 始终调用 LLM 判断是否需要中间锚点（理念 12）
     //    文档："路线锚点规划器：从可实现路径里面找到拥有重要的实体变化以及中间实体出现的
@@ -693,43 +896,6 @@ Return ONLY a JSON array of tool name strings, for example:
         }
         return [];
       },
-
-      /**
-       * LLM 语义工具匹配（理念 7 + 理念 11）
-       *
-       * 在 RoutePlanner 结构化+文本匹配均失败时调用。
-       * 与 selectTools 的区别：此方法在路由匹配阶段判断直达路径是否存在，
-       * 而 selectTools 在已确定需要工具时选择具体工具。
-       */
-      matchToolsSemantic: async ({ start, goal, tools }) => {
-        if (tools.length === 0) return [];
-
-        const toolDescriptions = tools
-          .map((t) => `- ${t.name}: ${t.description}`)
-          .join('\n');
-
-        const prompt = `Given a start entity and a goal entity, determine which tools can directly transform the start into the goal.
-
-Start entity: ${start.type} (${String(start.summary || '')})
-Goal entity: ${goal.type} (${String(goal.summary || '')})
-
-Available tools:
-${toolDescriptions}
-
-Which tools can perform this transformation? Return ONLY a JSON array of tool name strings, for example: ["web_search", "execute_shell_command"]
-If no tool can do this directly, return []`;
-
-        try {
-          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 256 });
-          if (Array.isArray(result)) {
-            const validNames = new Set(tools.map((t) => t.name));
-            return result.filter((n): n is string => typeof n === 'string' && validNames.has(n));
-          }
-        } catch {
-          // LLM 失败时返回空
-        }
-        return [];
-      },
     };
   }
 
@@ -765,7 +931,8 @@ If no tool can do this directly, return []`;
   }
 
   /** 生成人类可读的实体标签 */
-  private entityLabel(entity: DataEntity): string {
+  private entityLabel(entity: DataEntity | undefined | null): string {
+    if (!entity) return 'unknown';
     return entity.summary ? `${entity.type}(${entity.summary})` : entity.type;
   }
 

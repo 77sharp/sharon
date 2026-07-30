@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { Anchor, DataEntity, DataEntityType, EntityRequirement } from './types.js';
+import { RoutePlanner, type StateDiffRouteResult } from './route-planner.js';
 
 /** 工具描述，用于规划器匹配数据实体转换 */
 export interface ToolDescription {
@@ -16,13 +17,15 @@ export interface ToolDescription {
   /**
    * 工具产出的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
    * RoutePlanner 优先用此做精确结构化匹配
+   * spec structured-tool-matching：强类型化，编译期保证是有效 DataEntityType
    */
-  produces?: string[];
+  produces?: DataEntityType[];
   /**
    * 工具消费的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
    * RoutePlanner 优先用此做精确结构化匹配
+   * spec structured-tool-matching：强类型化，编译期保证是有效 DataEntityType
    */
-  consumes?: string[];
+  consumes?: DataEntityType[];
 }
 
 /** LLM 建议的中间实体候选（可携带工具建议） */
@@ -51,28 +54,16 @@ export interface PlanningLLM {
   }): Promise<IntermediateCandidate[]>;
 
   /**
-   * LLM 工具选择：当 RoutePlanner 结构化/文本匹配均失败时，
+   * LLM 工具选择：当 RoutePlanner 结构化匹配失败时，
    * 由 LLM 根据任务语义选择最合适的工具。
    *
    * 解决工具 produces 声明不精确导致匹配失败的问题：
    * 大多数工具 produces=['tool_result']，无法匹配 tool_result→file 等 transition。
    * LLM 能理解任务语义，选择正确的工具（如 web_search 用于搜索、execute_shell_command 用于下载）。
+   *
+   * spec structured-tool-matching：仅在"中间锚点工具选择"层介入，不参与 RoutePlanner 结构化匹配
    */
   selectTools(params: {
-    start: DataEntity;
-    goal: DataEntity;
-    tools: ToolDescription[];
-  }): Promise<string[]>;
-
-  /**
-   * LLM 语义工具匹配：当 RoutePlanner 结构化/文本匹配均失败时，
-   * 由 LLM 判断哪些工具能语义上完成 start→goal 变换。
-   *
-   * 与 selectTools 的区别：
-   * - selectTools：在 RoutePlanner 已确定需要中间锚点后选择工具
-   * - matchToolsSemantic：在 RoutePlanner 匹配阶段判断直达路径是否存在
-   */
-  matchToolsSemantic(params: {
     start: DataEntity;
     goal: DataEntity;
     tools: ToolDescription[];
@@ -83,6 +74,18 @@ export interface PlanningLLM {
 export interface AnchorPlannerOptions {
   /** 最大递归深度，默认 5 */
   maxDepth?: number;
+  /** RoutePlanner 实例（可选；未传则用 toolRegistry 自动创建） */
+  routePlanner?: RoutePlanner;
+}
+
+/** 多实体规划结果 */
+export interface MultiEntityPlanResult {
+  /** 规划出的锚点链 */
+  anchors: Anchor[];
+  /** StateDiffRouteResult（用于上层决策） */
+  stateDiffResult: StateDiffRouteResult;
+  /** 未覆盖的维度（同 stateDiffResult.uncovered） */
+  uncovered: StateDiffRouteResult['uncovered'];
 }
 
 /** 递归二分锚点规划器 */
@@ -90,16 +93,158 @@ export class AnchorPlanner {
   private toolRegistry: ToolRegistryLike;
   private llm: PlanningLLM;
   private maxDepth: number;
+  private routePlanner: RoutePlanner;
 
   constructor(toolRegistry: ToolRegistryLike, llm: PlanningLLM, options?: AnchorPlannerOptions) {
     this.toolRegistry = toolRegistry;
     this.llm = llm;
     this.maxDepth = options?.maxDepth ?? 5;
+    this.routePlanner =
+      options?.routePlanner ??
+      new RoutePlanner(toolRegistry, llm);
   }
 
   /** 规划从 startEntity 到 goalEntity 的锚点链 */
   async plan(startEntity: DataEntity, goalEntity: DataEntity): Promise<Anchor[]> {
     return this.planRecursive(startEntity, goalEntity, 0);
+  }
+
+  /**
+   * 多实体规划（理念 9 治本：用 StateDiff 拆分 3 维差异独立规划）
+   *
+   * 与 plan() 的关键区别：
+   * - plan()：单对实体，规划 start→goal 单条路径
+   * - planMultiEntity()：多实体集合，拆 3 维差异独立规划
+   *   - modifications: 每个 modification 用 matchedTools 构造锚点
+   *   - additions: 每个 addition 用 matchedTools 构造锚点（缺工具时尝试 LLM 建议）
+   *   - removals: 通常不需要锚点（直接归档）
+   *
+   * 流程：
+   * 1. 调用 routePlanner.planRouteWithStateDiff 拆 3 维
+   * 2. 对每个有工具覆盖的 modification/addition，用 matchedTools 构造锚点
+   * 3. 对 uncovered 维度，逐个调用 planRecursive 尝试 LLM 建议
+   * 4. 合并所有锚点为最终列表
+   *
+   * @param startEntities 0a 起始锚点的实体列表
+   * @param goalEntities 0b 目标锚点的实体列表
+   * @returns MultiEntityPlanResult
+   */
+  async planMultiEntity(
+    startEntities: DataEntity[],
+    goalEntities: DataEntity[],
+  ): Promise<MultiEntityPlanResult> {
+    // 步骤 1：用 RoutePlanner.planRouteWithStateDiff 拆 3 维
+    const stateDiffResult = this.routePlanner.planRouteWithStateDiff(
+      startEntities,
+      goalEntities,
+    );
+
+    const allAnchors: Anchor[] = [];
+    const seenAnchorKeys = new Set<string>();
+
+    // 步骤 2a：对有工具覆盖的 modification 构造锚点
+    for (const m of stateDiffResult.stateDiff.modifications) {
+      const key = `${m.before.id}->${m.after.id}`;
+      const tools = stateDiffResult.modificationTools[key] ?? [];
+      if (tools.length > 0) {
+        const anchor = this.buildAnchorWithTools(m.before, m.after, tools.map((t) => t.name));
+        const dedupKey = anchor.id;
+        if (!seenAnchorKeys.has(dedupKey)) {
+          allAnchors.push(anchor);
+          seenAnchorKeys.add(dedupKey);
+        }
+      } else {
+        // 未覆盖：尝试 LLM 建议的递归规划
+        try {
+          const sub = await this.plan(m.before, m.after);
+          for (const a of sub) {
+            if (!seenAnchorKeys.has(a.id)) {
+              allAnchors.push(a);
+              seenAnchorKeys.add(a.id);
+            }
+          }
+        } catch {
+          // 单个 modification 失败不阻断其他
+        }
+      }
+    }
+
+    // 步骤 2b：对有工具覆盖的 addition 构造锚点
+    for (const added of stateDiffResult.stateDiff.additions) {
+      const tools = stateDiffResult.additionTools[added.id] ?? [];
+      // 起点：从 startEntities 选最相关的（类型匹配或第一个）
+      const start = this.pickAdditionStart(startEntities, added);
+      if (tools.length > 0) {
+        const anchor = this.buildAnchorWithTools(start, added, tools.map((t) => t.name));
+        const dedupKey = anchor.id;
+        if (!seenAnchorKeys.has(dedupKey)) {
+          allAnchors.push(anchor);
+          seenAnchorKeys.add(dedupKey);
+        }
+      } else {
+        // 未覆盖：尝试 planAddition（递归 LLM 建议）
+        const additionAnchors = await this.planAddition(startEntities, added);
+        for (const a of additionAnchors) {
+          if (!seenAnchorKeys.has(a.id)) {
+            allAnchors.push(a);
+            seenAnchorKeys.add(a.id);
+          }
+        }
+      }
+    }
+
+    // 步骤 2c：removals 通常不需要锚点（实体由实体管理器自动归档）
+
+    return {
+      anchors: allAnchors,
+      stateDiffResult,
+      uncovered: stateDiffResult.uncovered,
+    };
+  }
+
+  /**
+   * 为 addition 选择最相关的起点（从 startEntities 中）
+   * 优先级：同类型 > 同 summary 关键词 > 第一个
+   */
+  private pickAdditionStart(
+    startEntities: DataEntity[],
+    added: DataEntity,
+  ): DataEntity {
+    if (startEntities.length === 0) return added;
+    // 同类型优先
+    const sameType = startEntities.find((e) => e.type === added.type);
+    if (sameType) return sameType;
+    // summary 关键词匹配
+    if (added.summary) {
+      const summaryMatch = startEntities.find((e) =>
+        e.summary && added.summary && e.summary.toLowerCase().includes(added.summary.toLowerCase().slice(0, 10)),
+      );
+      if (summaryMatch) return summaryMatch;
+    }
+    return startEntities[0];
+  }
+
+  /**
+   * 规划单个 addition：从 startEntities 中找出最近的起点，规划到 added
+   *
+   * 策略：
+   * 1. 如果 added 本身有工具直达（produces match）→ 用 RoutePlanner 验证 + planRecursive
+   * 2. 否则调用 LLM.suggestIntermediateEntities 找中间实体
+   * 3. 都没有 → 用内禀能力兜底（fallbackToIntrinsic）
+   */
+  private async planAddition(
+    startEntities: DataEntity[],
+    added: DataEntity,
+  ): Promise<Anchor[]> {
+    // 起点选择：startEntities 中第一个未 modified 的实体，或第一个实体
+    const start = startEntities[0] ?? added;
+    try {
+      // 直接尝试 planRecursive（内部会处理 canTransformDirectly + LLM 建议）
+      return await this.planRecursive(start, added, 0);
+    } catch {
+      // 失败时返回空数组（让上层处理 uncovered）
+      return [];
+    }
   }
 
   private async planRecursive(
@@ -190,51 +335,36 @@ export class AnchorPlanner {
   private buildAnchorWithTools(
     start: DataEntity,
     goal: DataEntity,
-    _tools: string[],
+    tools: string[],
   ): Anchor {
+    // 把工具名编码到 anchor name 中，便于跟踪和调试
+    const toolTag = tools.length > 0 ? ` [${tools.join(',')}]` : '';
     return {
       id: `anchor_${randomUUID().slice(0, 8)}`,
-      name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}`,
+      name: `${this.entityLabel(start)} -> ${this.entityLabel(goal)}${toolTag}`,
       inputEntities: [this.toRequirement(start)],
+      ...(tools.length > 0 ? { tools } : {}),
     };
   }
 
-  /** 判断是否存在工具可以直接从 start 转换到 goal */
+  /**
+   * 判断是否存在工具可以直接从 start 转换到 goal
+   * spec structured-tool-matching：使用 RoutePlanner 的纯结构化匹配
+   * （tool.consumes ⊇ {start.type} && tool.produces ⊇ {goal.type}）
+   */
   private canTransformDirectly(start: DataEntity, goal: DataEntity): boolean {
-    return this.findMatchingTools(start, goal).length > 0;
-  }
-
-  /** 根据实体标签查找同时匹配 start 和 goal 的真实工具（排除内禀能力） */
-  private findMatchingTools(start: DataEntity, goal: DataEntity): ToolDescription[] {
-    const startLabels = this.entityLabels(start);
-    const goalLabels = this.entityLabels(goal);
-    const tools = this.toolRegistry.getAll().filter((t) => t.kind !== 'intrinsic');
-
-    return tools.filter((tool) => {
-      const text = `${tool.name} ${tool.description}`.toLowerCase();
-      const matchesStart = this.matchesLabels(startLabels, text);
-      const matchesGoal = this.matchesLabels(goalLabels, text);
-      return matchesStart && matchesGoal;
-    });
+    const route = this.routePlanner.planRoute([start], [goal]);
+    return route.direct && route.matchedTools.length > 0;
   }
 
   /**
-   * 判断工具文本是否匹配实体的标签集合
-   * 有强标签（summary 关键词）时只使用强标签；否则回退到弱标签（type）
+   * spec structured-tool-matching：findMatchingTools 已删除
+   * 直接使用 RoutePlanner.planRoute 做结构化匹配
    */
-  private matchesLabels(
-    labels: { strong: string[]; weak: string[] },
-    text: string,
-  ): boolean {
-    const strong = labels.strong.filter(Boolean).map((l) => l.toLowerCase());
-    if (strong.length > 0) {
-      return strong.some((label) => text.includes(label));
-    }
-    const weak = labels.weak.filter(Boolean).map((l) => l.toLowerCase());
-    return weak.some((label) => text.includes(label));
-  }
 
-  /** 构建一个直接转换锚点 */
+  /**
+   * 构建一个直接转换锚点
+   */
   private buildDirectAnchor(start: DataEntity, goal: DataEntity): Anchor {
     return {
       id: `anchor_${randomUUID().slice(0, 8)}`,
@@ -269,30 +399,6 @@ export class AnchorPlanner {
   /** 判断两个实体是否表示同一目标 */
   private isSameEntity(a: DataEntity, b: DataEntity): boolean {
     return a.type === b.type && (a.summary || '') === (b.summary || '');
-  }
-
-  /** 获取用于匹配工具文本的实体标签（强/弱两组） */
-  private entityLabels(entity: DataEntity): { strong: string[]; weak: string[] } {
-    const strong: string[] = [];
-    const weak: string[] = [entity.type];
-
-    if (entity.summary) {
-      if (entity.type === 'user_input') {
-        // 用户输入的具体内容不应作为工具匹配依据，只保留类型标签
-        strong.push('user_input');
-      } else {
-        // 提取摘要中的核心词作为强标签，忽略常见前缀与标点
-        const normalized = entity.summary
-          .toLowerCase()
-          .replace(/[^a-z0-9_]+/g, ' ')
-          .trim();
-        for (const word of normalized.split(/\s+/).filter(Boolean)) {
-          strong.push(word);
-        }
-      }
-    }
-
-    return { strong, weak };
   }
 
   /** 生成人类可读的实体标签 */

@@ -177,20 +177,30 @@ describe('AnchorAnalyzer', () => {
       expect(userInputEntities[0].id).toBe('u_new');
     });
 
-    it('returns user_input and system_stance when repository is empty', () => {
+    it('returns user_input + user_entity + system_stance when repository is empty', () => {
       const repo = new EntityRepositoryImpl();
 
       const entities = analyzer.analyzeStartAnchor('你好', repo);
 
-      // 空仓库时应至少返回 user_input 和 system_stance
-      expect(entities).toHaveLength(2);
+      // 空仓库时应至少返回 user_input、user_entity、system_stance
+      // 理念 10：user_entity 独立持久化，是 0a 起始锚点的核心组成
+      expect(entities).toHaveLength(3);
       expect(entities.map((e) => e.type)).toContain('user_input');
+      expect(entities.map((e) => e.type)).toContain('user_entity');
       expect(entities.map((e) => e.type)).toContain('system_stance');
 
       // user_input 内容应为传入的输入
       const userInput = entities.find((e) => e.type === 'user_input');
       expect(userInput).toBeDefined();
       expect(userInput!.content).toBe('你好');
+
+      // user_entity 应含本轮输入的 lastInput / inputHistory（理念 10）
+      const userEntity = entities.find((e) => e.type === 'user_entity');
+      expect(userEntity).toBeDefined();
+      const userEntityContent = userEntity!.content as { lastInput: string; inputHistory: Array<{ text: string }> };
+      expect(userEntityContent.lastInput).toBe('你好');
+      expect(userEntityContent.inputHistory).toHaveLength(1);
+      expect(userEntityContent.inputHistory[0].text).toBe('你好');
 
       // 不应写入仓库
       expect(repo.getAll()).toHaveLength(0);
@@ -279,15 +289,162 @@ describe('AnchorAnalyzer', () => {
       expect(docs).toHaveLength(1);
     });
 
-    it('sets provenance to anchorId=anchor-analyzer and llm=true on all predicted entities', async () => {
+    it('sets provenance to anchorId=anchor-analyzer on all predicted entities', async () => {
       const goals = await analyzer.predictGoalAnchor('帮我写一个大纲', []);
 
       for (const e of goals) {
         expect(e.provenance.anchorId).toBe('anchor-analyzer');
-        expect(e.provenance.llm).toBe(true);
         expect(e.verified).toBe(false);
-        expect(e.dependencies).toEqual([]);
+        // llm 标志：draft_output 和特殊目标恒为 true（本地代码推），
+        // expected_user_entity / expected_system_stance 在无 LLM 时为 false（退化为复制 0a）
+        if (e.type === 'expected_user_entity' || e.type === 'expected_system_stance') {
+          expect(e.provenance.llm).toBe(false);
+        } else {
+          expect(e.provenance.llm).toBe(true);
+        }
       }
+    });
+
+    // 治本测试：LLM 即使推了 draft_output，也不应重复（本地代码已推 1 个）
+    it('LLM predictGoalEntity 返回 draft_output 时被去重（不重复推）', async () => {
+      const goalLLM = {
+        predictGoalEntity: async (_input: string, _startEntities?: unknown[]) => ({
+          type: 'draft_output',
+          summary: 'LLM wants to push draft_output',
+        }),
+      };
+      const analyzerWithLLM = new AnchorAnalyzer(goalLLM);
+      const goals = await analyzerWithLLM.predictGoalAnchor('你好', []);
+      // 应该只 1 个 draft_output（本地代码推的），LLM 推的 draft_output 应被去重
+      // 总数 3：draft_output + expected_user_entity + expected_system_stance
+      const draftOutputs = goals.filter((e) => e.type === 'draft_output');
+      expect(draftOutputs).toHaveLength(1);
+      expect(goals).toHaveLength(3);
+    });
+
+    it('LLM predictGoalEntity 返回特殊类型时正确追加（document/file/tool_result）', async () => {
+      const goalLLM = {
+        predictGoalEntity: async (_input: string, _startEntities?: unknown[]) => ({
+          type: 'document',
+          summary: 'Goal: special document',
+        }),
+      };
+      const analyzerWithLLM = new AnchorAnalyzer(goalLLM);
+      const goals = await analyzerWithLLM.predictGoalAnchor('复杂任务', []);
+      // 本地代码 1 个 draft_output + expected_user_entity + expected_system_stance
+      // + LLM 1 个 document = 4
+      expect(goals).toHaveLength(4);
+      expect(goals.filter((e) => e.type === 'draft_output')).toHaveLength(1);
+      expect(goals.filter((e) => e.type === 'document')).toHaveLength(1);
+      expect(goals.filter((e) => e.type === 'expected_user_entity')).toHaveLength(1);
+      expect(goals.filter((e) => e.type === 'expected_system_stance')).toHaveLength(1);
+    });
+
+    it('LLM predictGoalEntity 返回 null 时不追加（简单对话）', async () => {
+      const goalLLM = {
+        predictGoalEntity: async (_input: string, _startEntities?: unknown[]) => null,
+      };
+      const analyzerWithLLM = new AnchorAnalyzer(goalLLM);
+      const goals = await analyzerWithLLM.predictGoalAnchor('你好', []);
+      // 本地代码 1 个 draft_output + expected_user_entity + expected_system_stance = 3
+      expect(goals).toHaveLength(3);
+      expect(goals[0].type).toBe('draft_output');
+    });
+  });
+
+  // ====================================================================
+  // 理念 10：0b 目标锚点必须持有 expected_user_entity + expected_system_stance
+  // 作为 0a→0b 状态差异的预期基准
+  // ====================================================================
+
+  describe('predictGoalAnchor 持有 expected_user_entity + expected_system_stance (理念 10)', () => {
+    it('无 LLM 时，0b 持有 expected_user_entity + expected_system_stance（退化为复制 0a）', async () => {
+      const startUserEntity: DataEntity = makeEntity({
+        id: 'start-user-1',
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' },
+      });
+      const startSystemStance: DataEntity = makeEntity({
+        id: 'start-stance-1',
+        type: 'system_stance',
+        content: { tone: 'friendly' },
+      });
+      const goals = await analyzer.predictGoalAnchor('你好', [startUserEntity, startSystemStance]);
+
+      // draft_output + expected_user_entity + expected_system_stance = 3 个
+      expect(goals).toHaveLength(3);
+      expect(goals.map((e) => e.type)).toContain('draft_output');
+      expect(goals.map((e) => e.type)).toContain('expected_user_entity');
+      expect(goals.map((e) => e.type)).toContain('expected_system_stance');
+
+      // expected_user_entity 应复制 0a 的 content（无 LLM 推断）
+      const expectedUser = goals.find((e) => e.type === 'expected_user_entity')!;
+      expect((expectedUser.content as { currentIntent: string }).currentIntent).toBe('hi');
+      expect(expectedUser.provenance.llm).toBe(false);
+
+      // expected_system_stance 应复制 0a 的 tone
+      const expectedStance = goals.find((e) => e.type === 'expected_system_stance')!;
+      expect((expectedStance.content as { tone: string }).tone).toBe('friendly');
+      expect(expectedStance.provenance.llm).toBe(false);
+
+      // expected_* 依赖 0a 实体
+      expect(expectedUser.dependencies).toContain(startUserEntity.id);
+      expect(expectedStance.dependencies).toContain(startSystemStance.id);
+    });
+
+    it('LLM 推断 diff 后，0b 的 expected_user_entity 合并 LLM 推断的状态', async () => {
+      const startUserEntity: DataEntity = makeEntity({
+        id: 'start-user-2',
+        type: 'user_entity',
+        content: { profile: {}, lastInput: '帮我总结这篇文章', inputHistory: [], currentIntent: 'summary request' },
+      });
+      const startSystemStance: DataEntity = makeEntity({
+        id: 'start-stance-2',
+        type: 'system_stance',
+        content: { tone: 'friendly' },
+      });
+      const goalLLM = {
+        predictGoalEntity: async (_input: string, _startEntities?: unknown[]) => null,
+        predictEntityStateDiff: async (_input: string, _startEntities: unknown) => ({
+          userEntityDiff: { currentIntent: 'summary delivered', pendingQuestion: undefined },
+          systemStanceDiff: { tone: 'concise' },
+        }),
+      };
+      const analyzerWithLLM = new AnchorAnalyzer(goalLLM);
+      const goals = await analyzerWithLLM.predictGoalAnchor(
+        '帮我总结这篇文章',
+        [startUserEntity, startSystemStance],
+      );
+
+      // expected_user_entity 应合并 LLM 推断的 diff
+      const expectedUser = goals.find((e) => e.type === 'expected_user_entity')!;
+      const userContent = expectedUser.content as { currentIntent: string; lastInput: string; resolvedAt?: number };
+      expect(userContent.currentIntent).toBe('summary delivered');
+      // 0a 字段保留（除被 LLM diff 覆盖的）
+      expect(userContent.lastInput).toBe('帮我总结这篇文章');
+      // resolvedAt 应被自动设置（因为 currentIntent 推进）
+      expect(userContent.resolvedAt).toBeGreaterThan(0);
+      expect(expectedUser.provenance.llm).toBe(true);
+
+      // expected_system_stance 应合并 LLM 推断的 tone
+      const expectedStance = goals.find((e) => e.type === 'expected_system_stance')!;
+      expect((expectedStance.content as { tone: string }).tone).toBe('concise');
+      expect(expectedStance.provenance.llm).toBe(true);
+    });
+
+    it('0a 缺少 user_entity / system_stance 时，expected_* 退化为最小可用结构', async () => {
+      const goals = await analyzer.predictGoalAnchor('你好', []);
+
+      // 仍必须推 draft_output + expected_user_entity + expected_system_stance
+      expect(goals).toHaveLength(3);
+      expect(goals.map((e) => e.type)).toContain('expected_user_entity');
+      expect(goals.map((e) => e.type)).toContain('expected_system_stance');
+
+      const expectedUser = goals.find((e) => e.type === 'expected_user_entity')!;
+      const expectedStance = goals.find((e) => e.type === 'expected_system_stance')!;
+      // 无依赖（0a 缺失）
+      expect(expectedUser.dependencies).toEqual([]);
+      expect(expectedStance.dependencies).toEqual([]);
     });
   });
 

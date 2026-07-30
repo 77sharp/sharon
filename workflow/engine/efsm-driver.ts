@@ -286,7 +286,7 @@ export async function driveEFSM(deps: DriveEFSMDeps): Promise<DriveEFSMResult> {
     showConcept(10, 'progress', [
       `进入锚点(状态检查点): ${anchor.id} (${anchor.name})`,
       `inputEntities 类型: ${anchor.inputEntities.map((e) => e.type).join(', ') || '(无)'}`,
-    ], `${anchor.name} — 锚点进入（理念14：锚点不执行操作）`);
+    ], `${anchor.name} — 锚点进入`);
     onStatusChange?.(currentId, 'active');
 
     // 1. 检查 goal（在任何 action 之前——可能上一转换已满足 goal）

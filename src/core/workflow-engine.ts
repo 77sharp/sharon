@@ -41,7 +41,7 @@ import {
   type ToolRegistryLike,
 } from './anchor/anchor-planner.js';
 import { AnchorContextImpl } from './anchor/anchor-context.js';
-import type { Anchor, AnchorContext, DataEntity, EntityRepository, EntityRequirement, Snapshot, SystemState, Transition } from './anchor/types.js';
+import type { Anchor, AnchorContext, DataEntity, EFSMDefinition, EntityRepository, EntityRequirement, Snapshot, SystemState, Transition } from './anchor/types.js';
 import { LlmModule } from './modules/llm-module.js';
 import { EntityModule } from './modules/entity-module.js';
 import { ContextBuilderModule } from './modules/context-builder-module.js';
@@ -640,6 +640,9 @@ export class WorkflowEngine {
           llm: entity.provenance.llm,
         },
         verified: entity.verified,
+        // v1.4 spec time-aware-stance：发送 content 让 Stance Tab 能展示时间/环境
+        content: entity.content,
+        updatedAt: entity.updatedAt,
       },
     });
   }
@@ -778,20 +781,41 @@ Input: ${input}`;
         return [];
       },
 
-      predictGoalEntity: async (input: string) => {
+      predictGoalEntity: async (input: string, startEntities?: DataEntity[]) => {
+        const stateSummaryLines: string[] = [];
+        if (startEntities && startEntities.length > 0) {
+          stateSummaryLines.push('0a 实体目录（已有这些实体，请勿重复推 additions）:');
+          for (const e of startEntities) {
+            stateSummaryLines.push(`- ${e.type} (id=${e.id}, summary="${e.summary}")`);
+          }
+        } else {
+          stateSummaryLines.push('0a 实体目录: （空）');
+        }
+
         const prompt = `Given this user input, predict what type of entity the task should produce as its primary output.
 
-Valid entity types: file, document, tool_result, intermediate_data, draft_output
+${stateSummaryLines.join('\n')}
+
+Valid entity types: file, document, tool_result, intermediate_data
 
 User input: ${input}
 
 Respond with ONLY a JSON object: {"type": "entity_type", "summary": "brief description of the goal"}
-If the task is simple dialogue needing no special output type, respond with: {"type": "draft_output", "summary": "Reply text"}`;
+
+IMPORTANT:
+- Do NOT return "draft_output" — that is always predicted by the local code for any task.
+- Look at 0a entity list first. If 0a already has a 'file' entity for the same path, do NOT push 'file' again.
+- If the task is simple dialogue / greeting / casual chat with no special output type, return:
+  {"type": null, "summary": "simple dialogue, no extra goal entity needed"}`;
 
         try {
           const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 128 });
           if (result && typeof result === 'object' && 'type' in result) {
-            const r = result as { type: string; summary?: string };
+            const r = result as { type: string | null; summary?: string };
+            // LLM 返回 type: null → 简单对话，无需额外目标
+            if (r.type === null) {
+              return null;
+            }
             return { type: r.type, summary: r.summary || `Goal: ${r.type}` };
           }
         } catch {
@@ -800,6 +824,30 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         return null;
       },
     };
+  }
+
+  /**
+   * 注入 user_entity + system_stance 到 startEntities（理念 10）
+   *
+   * 0a 起始锚点必须包含 user_entity + system_stance 实体，
+   * 这样 planMultiEntity 才能基于 StateDiff 拆分 user_entity modification
+   * （自然语言任务成功 = user_entity 前后状态差异推进）。
+   *
+   * 如果 startEntities 已经有 user_entity/system_stance 则跳过（避免重复）。
+   */
+  private ensureUserEntityInStart(
+    startEntities: DataEntity[],
+    userEntity: DataEntity,
+    systemStance: DataEntity,
+  ): DataEntity[] {
+    const hasUserEntity = startEntities.some((e) => e.type === 'user_entity');
+    const hasSystemStance = startEntities.some((e) => e.type === 'system_stance');
+    if (hasUserEntity && hasSystemStance) return startEntities;
+    return [
+      ...startEntities,
+      ...(hasUserEntity ? [] : [userEntity]),
+      ...(hasSystemStance ? [] : [systemStance]),
+    ];
   }
 
   /**
@@ -832,16 +880,14 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     ]);
 
     // 6 步流程步骤 1：分析起始锚点 0a + 预测目标锚点 0b
-    showStep(1, 'start', [
-      'EntityParser.parseUserInput 解析用户输入为数据实体',
-      'AnchorAnalyzer.predictGoalState 预测任务完成后的目标锚点状态',
-    ]);
+    // 注意：showStep(1, 'start') 推迟到 parseUserInput + captureStartState + predictGoalState 之后，
+    // 这样"开始"状态能携带已解析的起始锚点实体和目标锚点实体列表。
 
     // 复用 EntityModule 持有的仓库（fs 持久化 + 跨 turn 状态）
     const repository = this.getEntity().getRepository();
     const extractionLLM = this.createEntityExtractionLLM();
     const parser = new EntityParser({ llm: extractionLLM });
-    const { userInput: userInputEntity, systemStance, predictedGoalEntities } =
+    const { userInput: userInputEntity, userEntity: userEntityEntity, systemStance, predictedGoalEntities } =
       await parser.parseUserInput(
         userMessage,
         sessionId,
@@ -865,19 +911,55 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     }
 
     // 展示：理念 1 + 理念 9 - 解析出 0a 和 0b
+    // v1.4 spec time-aware-stance：在状态锚点流转步骤中显示 system_stance 的当前时间 + 时段 + tone
+    const stanceContent = systemStance.content && typeof systemStance.content === 'object'
+      ? (systemStance.content as Record<string, unknown>)
+      : null;
+    const stanceTime = stanceContent?.currentTimeHuman;
+    const stanceTz = stanceContent?.timezone;
+    const stanceTimeOfDay = stanceContent?.timeOfDay;
+    const stanceSuggestedTone = stanceContent?.suggestedTone;
+    const stanceTimeLines: string[] = [];
+    if (typeof stanceTime === 'string') {
+      stanceTimeLines.push(
+        `系统当前时间: ${stanceTime}${typeof stanceTz === 'string' ? ` (${stanceTz})` : ''}`,
+      );
+    }
+    if (typeof stanceTimeOfDay === 'string') {
+      const tonePart = typeof stanceSuggestedTone === 'string'
+        ? ` → 推荐 tone: ${stanceSuggestedTone}`
+        : '';
+      stanceTimeLines.push(`时段: ${stanceTimeOfDay}${tonePart}`);
+    }
     showConcept(1, 'progress', [
       `起始锚点 0a: ${userInputEntity.type} (id=${userInputEntity.id})`,
       `目标锚点 0b: ${goalEntities.map((e) => e.type).join(', ') || '(自动预测)'}`,
       this.lastFinalOutput
         ? `上一轮 final_output: ${this.lastFinalOutput.type} (id=${this.lastFinalOutput.id}) → 注入本次 start`
         : '首次任务: 无上一轮 final_output',
+      ...stanceTimeLines,
     ]);
     showConcept(9, 'progress', [
       `起始锚点 0a 实体: ${startEntities.map((e) => e.type).join(', ')}`,
       `目标锚点 0b 实体: ${goalEntities.map((e) => e.type).join(', ')}`,
-      `user_entity: ${userInputEntity.type}, system_stance_entity: ${systemStance.type}`,
+      `user_entity: ${userEntityEntity.type}, system_stance_entity: ${systemStance.type}`,
     ]);
-    showStep(2, 'done', [
+
+    // 6 步流程步骤 1 · 开始 + 完成：携带已解析的起始/目标锚点实体列表
+    // start 列出解析出的实体，done 标记完成
+    const startEntityLines = startEntities.length > 0
+      ? startEntities.map((e) => `  0a · ${e.type} (id=${e.id})`)
+      : ['  0a · (无起始锚点实体)'];
+    const goalEntityLines = goalEntities.length > 0
+      ? goalEntities.map((e) => `  0b · ${e.type} (id=${e.id})`)
+      : ['  0b · (无目标锚点实体)'];
+    showStep(1, 'start', [
+      '已解析的起始锚点 0a 实体：',
+      ...startEntityLines,
+      '已预测的目标锚点 0b 实体：',
+      ...goalEntityLines,
+    ]);
+    showStep(1, 'done', [
       '✓ user_entity + system_stance_entity 已建立',
       `✓ draft_output 目标实体: ${goalEntities.find((e) => e.type === 'draft_output')?.type || '(fallback final_output)'}`,
     ]);
@@ -937,9 +1019,8 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     ]);
     showConcept(11, 'start', [
       'RoutePlanner 解析实体 → 工具能力匹配',
-      '阶段 1: produces/consumes 精确结构化匹配',
-      '阶段 2: 启发式参数推断（file/document/user_input）',
-      '阶段 3: 文本回退匹配',
+      '阶段 1: produces/consumes 精确结构化匹配（tool.consumes ⊇ startTypes && tool.produces ⊇ goalTypes）',
+      '阶段 2: 启发式参数推断（file/document/user_input 类型推断 + 名称模式匹配）',
     ]);
     showConcept(12, 'start', [
       'AnchorRoutePlanner 在路径中找重要中间锚点',
@@ -955,7 +1036,31 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       this.emitEFSMGraph({ kind: 'planning_step', planningStep: step });
     });
 
-    const efsm = await plannerModule.plan(userInputEntity, finalOutputEntity);
+    // 理念 9 治本：多实体场景用 planMultiEntity 拆分 3 维差异独立规划
+    // 单实体场景继续用 plan() 走单对递归二分
+    const useMultiEntityPlan = startEntities.length > 1 || goalEntities.length > 1;
+    let efsm: EFSMDefinition;
+    if (useMultiEntityPlan) {
+      // 注入 0a 全景（含 user_entity + system_stance）到 startEntities
+      // 确保 planMultiEntity 能看到 user_entity 状态变化
+      const enrichedStart = this.ensureUserEntityInStart(startEntities, userEntityEntity, systemStance);
+      const { efsm: planEfsm, planResult } = await plannerModule.planMultiEntity(
+        enrichedStart,
+        goalEntities,
+      );
+      efsm = planEfsm;
+      // 展示 planMultiEntity 拆分结果（理念 9 治本可视化）
+      showConcept(9, 'progress', [
+        `planMultiEntity StateDiff:`,
+        `  modifications: ${planResult.stateDiffResult.stateDiff.modifications.length}`,
+        `  additions: ${planResult.stateDiffResult.stateDiff.additions.length}`,
+        `  removals: ${planResult.stateDiffResult.stateDiff.removals.length}`,
+        `  unchanged: ${planResult.stateDiffResult.stateDiff.unchanged.length}`,
+        `uncovered: ${JSON.stringify(planResult.uncovered)}`,
+      ]);
+    } else {
+      efsm = await plannerModule.plan(userInputEntity, finalOutputEntity);
+    }
 
     // 发射 EFSM 图事件（Dashboard 可视化）
     this.emitEFSMGraph({
@@ -1008,7 +1113,7 @@ If the task is simple dialogue needing no special output type, respond with: {"t
     let lastWfCtx: WorkflowContext | undefined;
 
     // Task 8（理念 14）：为每个 transition 注入真实 action，
-    // 将 anchorInnerLoop 6 步执行逻辑封装到 transition.action 中
+    // 将 anchorInnerLoop 4 步执行逻辑封装到 transition.action 中
     //
     // Part II Task 22 治本 D：构造 efsmProgress（总段数 + 当前 transition 索引），
     // 注入每个 transition 对应的 WorkflowContext，让 LLM 始终知道任务进度。
@@ -1059,8 +1164,9 @@ If the task is simple dialogue needing no special output type, respond with: {"t
         sessionId,
         this.abortController?.signal,
         {
-          userEntity: userInputEntity,
+          userEntity: userEntityEntity,
           systemStanceEntity: systemStance,
+          previousUserEntity: this.lastSystemState?.user,
         },
       );
       // v1.4 Part III：跨任务状态衔接统一走 lastSystemState（在 createContext 前已恢复）
@@ -1163,8 +1269,9 @@ If the task is simple dialogue needing no special output type, respond with: {"t
                       sessionId,
                       this.abortController?.signal,
                       {
-                        userEntity: userInputEntity,
+                        userEntity: userEntityEntity,
                         systemStanceEntity: systemStance,
+                        previousUserEntity: this.lastSystemState?.user,
                       },
                       transition,
                     );
@@ -1278,12 +1385,12 @@ If the task is simple dialogue needing no special output type, respond with: {"t
       // 6 步流程步骤 5：系统从端点开始执行已确认可行的任务
       showStep(5, 'start', [
         'driveEFSM 按 transitions + guard 驱动锚点流转',
-        '每进入一个锚点执行 6 步 inner loop: receive→build→compact→call→tools→emit',
-        '失败时回退到上一快照，触发备用路径（理念 6）',
+        '每进入一个锚点执行 4 步 inner loop: capture-input→build-and-call→execute-tools→emit-and-stance',
+        '失败时回退到上一快照，触发备用路径',
       ]);
       showConcept(5, 'start', [
         '所有任务都走同一个 EFSM 状态机框架',
-        '工具调用和自然语言对话统一通过 anchorInnerLoop 6 步流程',
+        '工具调用和自然语言对话统一通过 anchorInnerLoop 4 步流程（capture-input → build-and-call → execute-tools → emit-and-stance）',
         '没有传统的预设模板 / TaskManager',
       ]);
       showConcept(14, 'start', [
@@ -1305,8 +1412,9 @@ If the task is simple dialogue needing no special output type, respond with: {"t
             sessionId,
             this.abortController?.signal,
             {
-              userEntity: userInputEntity,
+              userEntity: userEntityEntity,
               systemStanceEntity: systemStance,
+              previousUserEntity: this.lastSystemState?.user,
             },
             transition,
           );

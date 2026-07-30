@@ -47,7 +47,7 @@ function makeEntity(
 function makeSystemState(
   overrides?: Partial<SystemState>,
 ): SystemState {
-  const user = makeEntity({ id: 'u1', type: 'user_input', content: 'hi' });
+  const user = makeEntity({ id: 'u1', type: 'user_entity', content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' } });
   const stance = makeEntity({
     id: 's1',
     type: 'system_stance',
@@ -74,7 +74,7 @@ function makeSystemState(
 }
 
 function createMockAnchorContext(): AnchorContext {
-  const user = makeEntity({ type: 'user_input', content: 'hello' });
+  const user = makeEntity({ type: 'user_entity', content: { profile: {}, lastInput: 'hello', inputHistory: [], currentIntent: 'hello' } });
   const stance = makeEntity({
     type: 'system_stance',
     content: { tone: 'neutral' },
@@ -273,7 +273,7 @@ describe('WorkflowEngine 场景测试 (S44-S47)', () => {
     it('pushState 后 stateStack.length=1，popState 后 length=0', () => {
       const engine = new WorkflowEngine({ enableStateSnapshot: true });
       const repo = new EntityRepositoryImpl();
-      repo.add(makeEntity({ id: 'u1', type: 'user_input', content: 'hi' }));
+      repo.add(makeEntity({ id: 'u1', type: 'user_entity', content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' } }));
       repo.add(
         makeEntity({ id: 's1', type: 'system_stance', content: { tone: 'neutral' } }),
       );

@@ -273,6 +273,42 @@ function incrementToolCallCount(ctx: WorkflowContext, toolName: string): void {
   counts.set(toolName, (counts.get(toolName) ?? 0) + 1);
 }
 
+/**
+ * spec fix-double-response: 处理 generate_final_output 内禀调用
+ *
+ * 背景：local LLM（llama.cpp）不理解 OpenAI 结构化 tool_calls，
+ * 看到 system prompt 教 XML 工具调用格式后，会"伪造" `<function=generate_final_output>`
+ * 调用。系统应识别为"最终答案已生成"，提取 `output` 参数作为 final output，
+ * 跳过 toolManager.execute（无真实 execute），并 **不再 loop 回 build-and-call**。
+ *
+ * 这避免了 LLM 在两轮间输出双重回复（一次 XML 工具调用 + 一次 raw text）。
+ */
+function applyIntrinsicFinalOutput(
+  ctx: WorkflowContext,
+  args: Record<string, unknown>,
+  source: 'structured' | 'text',
+): void {
+  const output = typeof args.output === 'string'
+    ? args.output
+    : (typeof args.text === 'string' ? args.text : '');
+
+  ctx.finalResponse = output;
+  ctx.assistantContent = output;
+  ctx.hasToolCalls = false;
+  ctx.toolCalls = undefined;
+
+  if (ctx.anchorContext) {
+    const expectedType = ctx.anchorContext.transition?.outputEntity.type || 'final_output';
+    const draftOutput = createDataEntity({
+      type: expectedType,
+      content: output,
+      provenance: { anchorId: ctx.anchorContext.anchor.id, llm: true },
+      summary: `Final output (${source}): ${output.slice(0, 100)}`,
+    });
+    ctx.anchorContext.setOutput(draftOutput);
+  }
+}
+
 export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
   const toolModule = ctx.getModule<ToolModule>('tools');
   const skill = ctx.getModule<SkillModule>('skill');
@@ -307,6 +343,23 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
         await handleToolRegistrationRequest(ctx, tc);
         continue;
       }
+
+      // spec fix-double-response: generate_final_output 是内禀能力
+      // LLM 调用它表示"我的最终回答已生成"，不应再 loop 回 build-and-call 跑下一轮
+      // 提取 output 参数作为 final output，直接进入 emit-and-stance
+      if (tc.function.name === 'generate_final_output') {
+        let intrinsicArgs: Record<string, unknown> = {};
+        try {
+          intrinsicArgs = tc.function.arguments
+            ? JSON.parse(tc.function.arguments) as Record<string, unknown>
+            : {};
+        } catch {
+          intrinsicArgs = { output: tc.function.arguments };
+        }
+        applyIntrinsicFinalOutput(ctx, intrinsicArgs, 'structured');
+        return { action: 'continue' };
+      }
+
       let args: Record<string, unknown> = {};
       try {
         args = tc.function.arguments ? JSON.parse(tc.function.arguments) as Record<string, unknown> : {};
@@ -452,6 +505,14 @@ export async function executeTools(ctx: WorkflowContext): Promise<StepResult> {
 
   if (textCalls.length > 0) {
     for (const tc of textCalls) {
+      // spec fix-double-response: XML 格式的 generate_final_output
+      // local LLM 通过 XML "伪造"工具调用（不通过结构化 tool_calls 字段）
+      // 同样作为"最终答案已生成"处理：提取 output，不再 loop
+      if (tc.name === 'generate_final_output') {
+        applyIntrinsicFinalOutput(ctx, tc.arguments as Record<string, unknown>, 'text');
+        return { action: 'continue' };
+      }
+
       const toolInfo = toolManager.get(tc.name);
       if (!toolInfo) continue;
 

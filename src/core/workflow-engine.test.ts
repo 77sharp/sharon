@@ -35,7 +35,11 @@ function makeEntity(partial: Partial<DataEntity> & { id: string; type: DataEntit
 }
 
 function makeSystemState(overrides?: Partial<SystemState>): SystemState {
-  const userEntity = makeEntity({ id: 'u1', type: 'user_input', content: 'hi' });
+  const userEntity = makeEntity({
+    id: 'u1',
+    type: 'user_entity',
+    content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' },
+  });
   const stance = makeEntity({ id: 's1', type: 'system_stance', content: { tone: 'neutral' } });
   const finalOutput = makeEntity({ id: 'fo1', type: 'final_output', content: 'result' });
   return {
@@ -99,7 +103,7 @@ describe('WorkflowEngine - lastSystemState 跨任务衔接 (Part II Task 14)', (
     const finalOutput = makeEntity({ id: 'fo-x', type: 'final_output', content: 'X' });
     const state = makeSystemState({
       entities: [
-        makeEntity({ id: 'u1', type: 'user_input' }),
+        makeEntity({ id: 'u1', type: 'user_entity' }),
         makeEntity({ id: 's1', type: 'system_stance' }),
         finalOutput,
       ],
@@ -139,7 +143,7 @@ describe('WorkflowEngine - lastSystemState 跨任务衔接 (Part II Task 14)', (
     const stateDir = path.join(tmpDir, '.sharon', 'state');
     await fs.mkdir(stateDir, { recursive: true });
 
-    const userEntity = makeEntity({ id: 'u-disk', type: 'user_input', content: 'disk-user' });
+    const userEntity = makeEntity({ id: 'u-disk', type: 'user_entity', content: { profile: {}, lastInput: 'disk-user', inputHistory: [], currentIntent: 'disk-user' } });
     const stance = makeEntity({ id: 's-disk', type: 'system_stance', content: { tone: 'disk' } });
     const fo = makeEntity({ id: 'fo-disk', type: 'final_output', content: 'disk-fo' });
     const stateFile = path.join(stateDir, 'last_state.json');
@@ -184,7 +188,7 @@ describe('WorkflowEngine - lastSystemState 跨任务衔接 (Part II Task 14)', (
     const stateDir = path.join(tmpDir, '.sharon', 'state');
     await fs.mkdir(stateDir, { recursive: true });
 
-    const userEntity = makeEntity({ id: 'u-persist', type: 'user_input', content: 'persist-user' });
+    const userEntity = makeEntity({ id: 'u-persist', type: 'user_entity', content: { profile: {}, lastInput: 'persist-user', inputHistory: [], currentIntent: 'persist-user' } });
     const stance = makeEntity({ id: 's-persist', type: 'system_stance', content: { tone: 'persist' } });
     const fo = makeEntity({ id: 'fo-persist', type: 'final_output', content: 'persist-fo' });
     await fs.writeFile(
@@ -213,7 +217,7 @@ describe('WorkflowEngine - lastSystemState 跨任务衔接 (Part II Task 14)', (
 
   it('lastSystemState 不存在时，setLastSystemState(undefined) 不会保留旧 final_output', () => {
     const fo = makeEntity({ id: 'fo-old', type: 'final_output' });
-    engine.setLastSystemState(makeSystemState({ entities: [makeEntity({ id: 'u' as string, type: 'user_input' }), makeEntity({ id: 's' as string, type: 'system_stance' }), fo] }));
+    engine.setLastSystemState(makeSystemState({ entities: [makeEntity({ id: 'u' as string, type: 'user_entity' }), makeEntity({ id: 's' as string, type: 'system_stance' }), fo] }));
     // 清除
     engine.setLastSystemState(undefined);
     expect(engine.getLastSystemState()).toBeUndefined();
@@ -221,10 +225,10 @@ describe('WorkflowEngine - lastSystemState 跨任务衔接 (Part II Task 14)', (
     const stateNoFO: SystemState = {
       stateId: 'state_no_fo',
       capturedAt: 5000,
-      entities: [makeEntity({ id: 'u2', type: 'user_input' })],
+      entities: [makeEntity({ id: 'u2', type: 'user_entity' })],
       workspace: { workspaceDir: '', files: new Map(), capturedAt: 5000 },
       stance: makeEntity({ id: 's2', type: 'system_stance' }),
-      user: makeEntity({ id: 'u2', type: 'user_input' }),
+      user: makeEntity({ id: 'u2', type: 'user_entity' }),
     };
     engine.setLastSystemState(stateNoFO);
     const got = engine.getLastSystemState();

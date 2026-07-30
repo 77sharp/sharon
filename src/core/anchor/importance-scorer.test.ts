@@ -121,6 +121,60 @@ describe('ImportanceScorer', () => {
     expect(sorted[0].id).toBe('hi');
   });
 
+  // === spec fix-user-input-cumulative Task 5：sortByImportance 二级 tie-break 按 createdAt 降序 ===
+  it('sortByImportance tie-breaks by createdAt desc when importance is equal', () => {
+    const scorer = new ImportanceScorer();
+    // 两条同 importance 的 user_input（模拟多轮对话累积）：
+    // 旧的 createdAt 小，新的 createdAt 大
+    const oldInput = createEntity({
+      id: 'u_old',
+      type: 'user_input',
+      createdAt: 1000,
+      importance: 1.0,
+    });
+    const newInput = createEntity({
+      id: 'u_new',
+      type: 'user_input',
+      createdAt: 2000,
+      importance: 1.0,
+    });
+    // 输入顺序：旧 → 新；期望排序后：新 → 旧
+    const sorted = scorer.sortByImportance([oldInput, newInput]);
+    expect(sorted[0].id).toBe('u_new');
+    expect(sorted[1].id).toBe('u_old');
+  });
+
+  it('sortByImportance tie-break still respects primary importance ordering', () => {
+    const scorer = new ImportanceScorer();
+    // importance 不同，createdAt 也不同；主键 importance 仍应赢
+    const a = createEntity({
+      id: 'a',
+      type: 'final_output',
+      createdAt: 2000, // 较新
+      importance: 0.9,
+    });
+    const b = createEntity({
+      id: 'b',
+      type: 'user_input',
+      createdAt: 1000, // 较旧
+      importance: 1.0,
+    });
+    const sorted = scorer.sortByImportance([a, b]);
+    // importance 大的 b 应排前面，行为不变
+    expect(sorted[0].id).toBe('b');
+    expect(sorted[1].id).toBe('a');
+  });
+
+  it('sortByImportance does not mutate the input array', () => {
+    const scorer = new ImportanceScorer();
+    const a = createEntity({ id: 'a', type: 'user_input', importance: 1.0, createdAt: 1 });
+    const b = createEntity({ id: 'b', type: 'user_input', importance: 1.0, createdAt: 2 });
+    const input = [a, b];
+    scorer.sortByImportance(input);
+    expect(input[0].id).toBe('a');
+    expect(input[1].id).toBe('b');
+  });
+
   it('scoreAll attaches importance to each entity', () => {
     const scorer = new ImportanceScorer();
     const repo = new Map<string, DataEntity>();

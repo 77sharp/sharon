@@ -53,6 +53,7 @@ describe('ToolRegistrarModule', () => {
       source: 'llm',
       signature: 'sig-abc',
       produces: ['intermediate_data'],
+      consumes: ['user_input'],
     });
 
     expect(result.accepted).toBe(true);
@@ -98,6 +99,7 @@ describe('ToolRegistrarModule', () => {
       source: 'system',
       signature: 'sig',
       produces: ['intermediate_data'],
+      consumes: ['user_input'],
     });
 
     expect(result.accepted).toBe(false);
@@ -128,14 +130,15 @@ describe('ToolRegistrarModule', () => {
   it('describeCapabilities infers produces from tool name "to" pattern', async () => {
     const { tools, registrar } = await makeSetup();
     tools.register({
-      name: 'docx_to_xml',
-      description: 'Convert a docx file to xml',
+      name: 'docx_to_document',
+      description: 'Convert a docx file to document',
       parameters: { path: { type: 'string' } },
       async execute(): Promise<ToolResult> { return { success: true, data: null }; },
     });
     const caps = registrar.describeCapabilities();
-    const cap = caps.find((c) => c.name === 'docx_to_xml');
-    expect(cap?.produces).toEqual(['xml']);
+    const cap = caps.find((c) => c.name === 'docx_to_document');
+    // spec structured-tool-matching：推断 produces 必须是有效 DataEntityType
+    expect(cap?.produces).toEqual(['document']);
   });
 
   it('describeCapabilities infers consumes from parameter names', async () => {

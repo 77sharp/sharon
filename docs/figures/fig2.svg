@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="480" viewBox="0 0 700 480" font-family="SimSun, 宋体, serif">
+  <text x="350.0" y="28" text-anchor="middle" font-size="15" font-family="SimSun, 宋体, serif" fill="black">图2  锚点规划树（递归二分，maxDepth=2）</text>
+  <line x1="120" y1="380" x2="350.0" y2="260" stroke="black" stroke-width="1.2"/>
+  <line x1="350.0" y1="260" x2="580" y2="380" stroke="black" stroke-width="1.2"/>
+  <line x1="235.0" y1="140" x2="120" y2="380" stroke="black" stroke-width="1.2"/>
+  <line x1="235.0" y1="140" x2="350.0" y2="260" stroke="black" stroke-width="1.2"/>
+  <line x1="465.0" y1="140" x2="350.0" y2="260" stroke="black" stroke-width="1.2"/>
+  <line x1="465.0" y1="140" x2="580" y2="380" stroke="black" stroke-width="1.2"/>
+  <circle cx="120" cy="380" r="26" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="120" y="385" text-anchor="middle" font-size="13" font-family="SimSun, 宋体, serif" fill="black">1a</text>
+  <circle cx="580" cy="380" r="26" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="580" y="385" text-anchor="middle" font-size="13" font-family="SimSun, 宋体, serif" fill="black">1b</text>
+  <circle cx="350.0" cy="260" r="26" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="350.0" y="265" text-anchor="middle" font-size="13" font-family="SimSun, 宋体, serif" fill="black">2a</text>
+  <circle cx="235.0" cy="140" r="23" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="235.0" y="145" text-anchor="middle" font-size="13" font-family="SimSun, 宋体, serif" fill="black">3a</text>
+  <circle cx="465.0" cy="140" r="23" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="465.0" y="145" text-anchor="middle" font-size="13" font-family="SimSun, 宋体, serif" fill="black">3b</text>
+  <text x="120" y="424" text-anchor="middle" font-size="11" font-family="SimSun, 宋体, serif" fill="black">起始锚点</text>
+  <text x="580" y="424" text-anchor="middle" font-size="11" font-family="SimSun, 宋体, serif" fill="black">最终锚点</text>
+  <text x="350.0" y="304" text-anchor="middle" font-size="11" font-family="SimSun, 宋体, serif" fill="black">中间锚点 (depth 0)</text>
+  <text x="235.0" y="181" text-anchor="middle" font-size="10" font-family="SimSun, 宋体, serif" fill="black">depth 1</text>
+  <text x="465.0" y="181" text-anchor="middle" font-size="10" font-family="SimSun, 宋体, serif" fill="black">depth 1</text>
+  <text x="235.0" y="312.0" text-anchor="middle" font-size="11" font-family="'Times New Roman', serif" fill="black">r2</text>
+  <text x="465.0" y="312.0" text-anchor="middle" font-size="11" font-family="'Times New Roman', serif" fill="black">r3</text>
+  <text x="350.0" y="430" text-anchor="middle" font-size="11" font-family="'Times New Roman', serif" fill="black">r1 (1a → 1b 基线)</text>
+  <text x="40" y="145" text-anchor="start" font-size="11" font-family="SimSun, 宋体, serif" fill="black">depth 1</text>
+  <text x="40" y="265" text-anchor="start" font-size="11" font-family="SimSun, 宋体, serif" fill="black">depth 0</text>
+  <text x="40" y="385" text-anchor="start" font-size="11" font-family="SimSun, 宋体, serif" fill="black">depth 基线</text>
+  <text x="350.0" y="465" text-anchor="middle" font-size="11" font-family="SimSun, 宋体, serif" fill="black">1a → 3a → 2a → 3b → 1b，共 1+2×2=5 段，与 maxSegments=5 对齐</text>
+</svg>

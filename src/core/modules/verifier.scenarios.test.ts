@@ -59,6 +59,8 @@ function makeMockCtx(opts: {
   inputs?: DataEntity[];
   anchor?: Anchor;
   transition?: Transition;
+  userEntity?: DataEntity;
+  previousUserEntity?: DataEntity;
 }): AnchorContext {
   const intermediate = opts.intermediate ?? [];
   const inputs = opts.inputs ?? [];
@@ -67,6 +69,8 @@ function makeMockCtx(opts: {
   // 如果未传入（key 不存在），则回退到 output
   const hasPreStanceKey = 'preStanceOutput' in opts;
   const preStanceOutput = opts.preStanceOutput;
+  // userEntity：显式传入时使用传入值；否则使用默认 user_entity 占位
+  const userEntity = opts.userEntity ?? makeEntity({ type: 'user_entity' });
 
   const ctx: Partial<AnchorContext> = {
     anchor: opts.anchor ?? { id: 'a-1', name: 'test', inputEntities: [] },
@@ -76,7 +80,8 @@ function makeMockCtx(opts: {
     intermediate,
     output,
     preStanceOutput: hasPreStanceKey ? preStanceOutput : output,
-    userEntity: makeEntity({ type: 'user_input' }),
+    userEntity,
+    previousUserEntity: opts.previousUserEntity,
     systemStanceEntity: makeEntity({ type: 'system_stance' }),
     roundCount: 0,
     transition: opts.transition,
@@ -300,6 +305,231 @@ describe('VerifierModule 场景测试 (S31-S38)', () => {
 
     const result = await verifier.verify([], ctx);
 
+    expect(result.valid).toBe(true);
+  });
+
+  // user_entity_diff：LLM 验证锚点执行前后 user_entity 状态差异
+  // 理念 10：自然语言任务成功 = 用户实体前后状态差异推进
+  describe('user_entity_diff (理念 10)', () => {
+    it('S39: 无 previousUserEntity 时跳过验证（首次任务/快照关闭）', async () => {
+      const userEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' },
+      });
+      const ctx = makeMockCtx({
+        userEntity,
+        // previousUserEntity 缺省
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(true);
+    });
+
+    it('S40: userEntity.type !== user_entity 时跳过（非自然语言任务）', async () => {
+      const notUserEntity = makeEntity({ type: 'system_stance' });
+      const prevUserEntity = makeEntity({ type: 'user_entity' });
+      const ctx = makeMockCtx({
+        userEntity: notUserEntity,
+        previousUserEntity: prevUserEntity,
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(true);
+    });
+
+    it('S41: LLM 不可用时静默跳过', async () => {
+      const userEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'hi', inputHistory: [{ text: 'hi', at: 1 }], currentIntent: 'hi' },
+      });
+      const prevUserEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'old', inputHistory: [], currentIntent: 'old' },
+      });
+      // 没有注入 LLM module（verifier module 的 ctx.getModule 返回 undefined）
+      const ctx = makeMockCtx({
+        userEntity,
+        previousUserEntity: prevUserEntity,
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(true);
+    });
+
+    it('S42: LLM 返回 valid=true 时通过', async () => {
+      // 注入 LLM module mock
+      const llmExtract = vi.fn().mockResolvedValue({ valid: true });
+      // 重新初始化 verifier module 并注入 LLM
+      verifier = new VerifierModule();
+      await verifier.initialize({
+        config: {},
+        getModule: (name: string) => {
+          if (name === 'llm') return { extract: llmExtract } as unknown;
+          return undefined;
+        },
+      } as unknown as Parameters<typeof verifier.initialize>[0]);
+
+      const userEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'new', inputHistory: [{ text: 'new', at: 2 }], currentIntent: 'new' },
+      });
+      const prevUserEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'old', inputHistory: [], currentIntent: 'old' },
+      });
+      const ctx = makeMockCtx({
+        userEntity,
+        previousUserEntity: prevUserEntity,
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(true);
+      expect(llmExtract).toHaveBeenCalledTimes(1);
+    });
+
+    it('S43: LLM 返回 valid=false 时验证失败并附带原因', async () => {
+      const llmExtract = vi.fn().mockResolvedValue({ valid: false, reason: 'user entity unchanged' });
+      verifier = new VerifierModule();
+      await verifier.initialize({
+        config: {},
+        getModule: (name: string) => {
+          if (name === 'llm') return { extract: llmExtract } as unknown;
+          return undefined;
+        },
+      } as unknown as Parameters<typeof verifier.initialize>[0]);
+
+      const userEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'same', inputHistory: [], currentIntent: 'same' },
+      });
+      const prevUserEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'same', inputHistory: [], currentIntent: 'same' },
+      });
+      const ctx = makeMockCtx({
+        userEntity,
+        previousUserEntity: prevUserEntity,
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(false);
+      expect(result.reason).toContain('用户实体前后状态未推进');
+      expect(result.reason).toContain('user entity unchanged');
+    });
+
+    it('S44: LLM 抛出异常时不阻断流程（valid=true）', async () => {
+      const llmExtract = vi.fn().mockRejectedValue(new Error('network down'));
+      verifier = new VerifierModule();
+      await verifier.initialize({
+        config: {},
+        getModule: (name: string) => {
+          if (name === 'llm') return { extract: llmExtract } as unknown;
+          return undefined;
+        },
+      } as unknown as Parameters<typeof verifier.initialize>[0]);
+
+      const userEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'a', inputHistory: [{ text: 'a', at: 1 }], currentIntent: 'a' },
+      });
+      const prevUserEntity = makeEntity({
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'b', inputHistory: [], currentIntent: 'b' },
+      });
+      const ctx = makeMockCtx({
+        userEntity,
+        previousUserEntity: prevUserEntity,
+      });
+
+      const result = await verifier.verify(['user_entity_diff'], ctx);
+      expect(result.valid).toBe(true);
+    });
+  });
+});
+
+describe('VerifierModule state_diff 验证器（基于 StateDiffCalculator）', () => {
+  let verifier: VerifierModule;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    verifier = new VerifierModule();
+    verifier.initialize(makeMockModuleCtx() as any);
+  });
+
+  it('无 previousStates 时跳过验证（向后兼容）', async () => {
+    const ctx = makeMockCtx({
+      inputs: [makeEntity({ type: 'user_input', content: 'hi' })],
+    });
+    const result = await verifier.verify(['state_diff'], ctx);
+    expect(result.valid).toBe(true);
+  });
+
+  it('previousStates 与当前状态完全相同：valid=false（无推进）', async () => {
+    const entity = makeEntity({ type: 'user_input', content: 'hi' });
+    const ctx = makeMockCtx({
+      inputs: [entity],
+    }) as AnchorContext & { previousStates: DataEntity[] };
+    ctx.previousStates = [entity]; // 完全相同
+    const result = await verifier.verify(['state_diff'], ctx);
+    expect(result.valid).toBe(false);
+    expect(result.reason).toContain('无推进');
+  });
+
+  it('modification 推进：currentIntent 从 ask → answered，valid=true', async () => {
+    const previousUser = makeEntity({
+      type: 'user_entity',
+      content: { currentIntent: 'ask weather' },
+    });
+    const currentUser = makeEntity({
+      type: 'user_entity',
+      content: { currentIntent: 'weather answered' },
+    });
+    const previousStates = [previousUser];
+    const ctx = makeMockCtx({
+      inputs: [currentUser],
+    }) as AnchorContext & { previousStates: DataEntity[] };
+    ctx.previousStates = previousStates;
+    const result = await verifier.verify(['state_diff'], ctx);
+    expect(result.valid).toBe(true);
+  });
+
+  it('addition 推进：新增 draft_output 实体，valid=true', async () => {
+    const previousUser = makeEntity({
+      type: 'user_input',
+      content: 'hi',
+    });
+    const currentDraft = makeEntity({
+      type: 'draft_output',
+      content: 'reply text',
+    });
+    const ctx = makeMockCtx({
+      inputs: [previousUser],
+      intermediate: [currentDraft],
+    }) as AnchorContext & { previousStates: DataEntity[] };
+    ctx.previousStates = [previousUser];
+    const result = await verifier.verify(['state_diff'], ctx);
+    expect(result.valid).toBe(true);
+  });
+
+  it('多维推进：modification + addition 都发生，valid=true', async () => {
+    const previousUser = makeEntity({
+      type: 'user_entity',
+      content: { currentIntent: 'ask' },
+    });
+    const currentUser = makeEntity({
+      type: 'user_entity',
+      content: { currentIntent: 'done' },
+    });
+    const currentDraft = makeEntity({
+      type: 'draft_output',
+      content: 'reply',
+    });
+    const ctx = makeMockCtx({
+      inputs: [currentUser],
+      intermediate: [currentDraft],
+    }) as AnchorContext & { previousStates: DataEntity[] };
+    ctx.previousStates = [previousUser];
+    const result = await verifier.verify(['state_diff'], ctx);
     expect(result.valid).toBe(true);
   });
 });

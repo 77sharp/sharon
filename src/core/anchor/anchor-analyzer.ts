@@ -12,7 +12,15 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { Anchor, DataEntity, DataEntityType, EntityRepository, EntityRequirement } from './types.js';
+import type {
+  Anchor,
+  DataEntity,
+  DataEntityType,
+  EntityRepository,
+  EntityRequirement,
+  UserEntityContent,
+  SystemStanceContent,
+} from './types.js';
 
 /** 目标关键词映射表 */
 const GOAL_KEYWORD_MAP: Array<{
@@ -31,9 +39,31 @@ export interface GoalPredictionLLM {
   /**
    * LLM 推断任务目标实体类型
    * @param input 用户输入
+   * @param startEntities 0a 起始锚点持有的实体（用于构造 0a 摘要传给 LLM）
    * @returns 目标实体类型和描述，null 表示无法推断
    */
-  predictGoalEntity(input: string): Promise<{ type: string; summary: string } | null>;
+  predictGoalEntity(
+    input: string,
+    startEntities?: DataEntity[],
+  ): Promise<{ type: string; summary: string } | null>;
+
+  /**
+   * LLM 推断 0a→0b 的状态差异（理念 10：自然语言任务成功 = 状态差异推进）
+   * 可选：未提供时 expected_* 退化为复制 0a 原状态
+   * @param input 用户输入
+   * @param startEntities 0a 起始锚点持有的实体（含 user_entity, system_stance, user_input 等）
+   * @returns 预期 0b 的 user_entity 和 system_stance content 增量。
+   *          - userEntityDiff: 相对于当前 user_entity 的字段更新（currentIntent / pendingQuestion / resolvedAt）
+   *          - systemStanceDiff: 相对于当前 system_stance 的字段更新（tone / persona）
+   *          - null 表示无法推断（保留 0a 原状态）
+   */
+  predictEntityStateDiff?(
+    input: string,
+    startEntities: DataEntity[],
+  ): Promise<{
+    userEntityDiff: Partial<UserEntityContent>;
+    systemStanceDiff: Partial<SystemStanceContent>;
+  } | null>;
 }
 
 /** 检测输入中是否包含文件路径（带扩展名） */
@@ -104,6 +134,7 @@ export class AnchorAnalyzer {
    *
    * 只返回与当前任务相关的实体（避免历史实体膨胀）：
    * - 最近一条 user_input（当前用户输入）
+   * - 最近一条 user_entity（用户实体，独立持久化，理念 10）
    * - 最近一条 system_stance
    * - 依赖当前 user_input 的实体（file/url/code_block/email 等，由 EntityParser 提取）
    * - user_profile（跨任务持久化）
@@ -124,7 +155,8 @@ export class AnchorAnalyzer {
     const entities = repository.getAll();
     const now = Date.now();
 
-    // 仓库为空：至少返回 user_input 和 system_stance 类型的实体
+    // 仓库为空：至少返回 user_input、user_entity、system_stance 类型的实体
+    // 理念 10：user_entity 独立持久化，是 0a 起始锚点的核心组成
     if (entities.length === 0) {
       return [
         {
@@ -136,6 +168,21 @@ export class AnchorAnalyzer {
           dependencies: [],
           createdAt: now,
           summary: `User input: ${userInput.slice(0, 100)}`,
+        },
+        {
+          id: `start_user_entity_${randomUUID().slice(0, 8)}`,
+          type: 'user_entity',
+          content: {
+            profile: {},
+            lastInput: userInput,
+            inputHistory: [{ text: userInput, at: now }],
+            currentIntent: userInput.slice(0, 100),
+          },
+          provenance: { anchorId: 'start-anchor', llm: false },
+          verified: false,
+          dependencies: [],
+          createdAt: now,
+          summary: 'User entity for start anchor (empty repo placeholder)',
         },
         {
           id: `start_system_stance_${randomUUID().slice(0, 8)}`,
@@ -160,7 +207,7 @@ export class AnchorAnalyzer {
     // 仓库非空但无 user_input：创建一个但不写入仓库
     if (!currentUserInput) {
       return [
-        ...entities.filter((e) => e.type === 'system_stance' || e.type === 'user_profile'),
+        ...entities.filter((e) => e.type === 'system_stance' || e.type === 'user_entity' || e.type === 'user_profile'),
         {
           id: `start_user_input_${randomUUID().slice(0, 8)}`,
           type: 'user_input',
@@ -177,17 +224,22 @@ export class AnchorAnalyzer {
 
     // 只返回与当前任务相关的实体：
     // 1. 当前 user_input（最近创建的）
-    // 2. 最近一条 system_stance
-    // 3. 依赖当前 user_input 的实体（file/url/code_block/email 等）
-    // 4. user_profile（跨任务持久化）
-    // 5. previousFinalOutput（理念 1：跨任务衔接）
+    // 2. 最近一条 user_entity（理念 10：用户实体独立持久化，必含）
+    // 3. 最近一条 system_stance
+    // 4. 依赖当前 user_input 的实体（file/url/code_block/email 等）
+    // 5. user_profile（跨任务持久化）
+    // 6. previousFinalOutput（理念 1：跨任务衔接）
     const latestSystemStance = entities
       .filter((e) => e.type === 'system_stance')
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    const latestUserEntity = entities
+      .filter((e) => e.type === 'user_entity')
       .sort((a, b) => b.createdAt - a.createdAt)[0];
 
     const relevantEntities = entities.filter((e) =>
       e.id === currentUserInput.id ||
       (latestSystemStance && e.id === latestSystemStance.id) ||
+      (latestUserEntity && e.id === latestUserEntity.id) ||
       e.type === 'user_profile' ||
       e.dependencies.includes(currentUserInput.id) ||
       (previousFinalOutput && e.id === previousFinalOutput.id)
@@ -215,7 +267,6 @@ export class AnchorAnalyzer {
    * @returns 目标锚点预测的实体列表
    */
   async predictGoalAnchor(userInput: string, startEntities: DataEntity[]): Promise<DataEntity[]> {
-    void startEntities; // 预留参数，当前基于规则预测不依赖起始实体
     const now = Date.now();
     const goalEntities: DataEntity[] = [];
     const lowered = userInput.toLowerCase();
@@ -232,6 +283,23 @@ export class AnchorAnalyzer {
       createdAt: now,
       summary: 'Goal: draft_output reply text',
     });
+
+    // 理念 10：自然语言任务成功 = user_entity 前后状态差异推进
+    // 0b 必须持有 expected_user_entity（预期下一步 user_entity 状态）和
+    // expected_system_stance（预期下一步 system_stance 状态），作为 0a→0b 状态差异的预期基准。
+    // 状态差异由 LLM 推断（基于 0a 起始状态 + userInput）。
+    // LLM 不可用或推断失败时，expected_* 退化为"复制 0a 原状态"（无差异 = 任务推进不显式）。
+    const startUserEntity = startEntities.find((e) => e.type === 'user_entity');
+    const startSystemStance = startEntities.find((e) => e.type === 'system_stance');
+    const stateDiff = this.goalLLM
+      ? await this.callPredictStateDiff(userInput, startEntities)
+      : null;
+    goalEntities.push(
+      this.buildExpectedUserEntity(startUserEntity, stateDiff?.userEntityDiff, now),
+    );
+    goalEntities.push(
+      this.buildExpectedSystemStance(startSystemStance, stateDiff?.systemStanceDiff, now),
+    );
 
     // 匹配任务关键词，预测对应目标文档实体
     let matchedGoal: DataEntity | undefined;
@@ -266,10 +334,13 @@ export class AnchorAnalyzer {
         summary: 'Goal: document output',
       });
     } else if (this.goalLLM) {
-      // 关键词和文件路径均未命中 → 用 LLM 推断目标实体类型
+      // 关键词和文件路径均未命中 → 用 LLM 推断"特殊"目标实体类型
+      // 注意：draft_output 已由本地代码 [L271-281] 总是推，LLM 不应再推 draft_output
+      // （否则会重复）。LLM 只推 document/file/tool_result/intermediate_data 等"额外目标"。
+      // 如果 LLM 判断是简单对话，预期返回 null（不推任何额外目标）。
       try {
-        const llmGoal = await this.goalLLM.predictGoalEntity(userInput);
-        if (llmGoal) {
+        const llmGoal = await this.goalLLM.predictGoalEntity(userInput, startEntities);
+        if (llmGoal && llmGoal.type !== 'draft_output') {
           goalEntities.push({
             id: `goal_llm_${randomUUID().slice(0, 8)}`,
             type: llmGoal.type as DataEntityType,
@@ -281,12 +352,107 @@ export class AnchorAnalyzer {
             summary: llmGoal.summary,
           });
         }
+        // llmGoal.type === 'draft_output' 时跳过：本地代码已推，LLM 重复是冗余
+        // llmGoal === null 时跳过：简单对话，无需额外目标
       } catch {
         // LLM 失败时不阻断，仅返回 draft_output
       }
     }
 
     return goalEntities;
+  }
+
+  /**
+   * 安全调用 LLM 推断 0a→0b 状态差异
+   * LLM 不可用 / 未提供 / 抛出异常时返回 null（让 expected_* 走退化分支）
+   */
+  private async callPredictStateDiff(
+    userInput: string,
+    startEntities: DataEntity[],
+  ): Promise<{
+    userEntityDiff: Partial<UserEntityContent>;
+    systemStanceDiff: Partial<SystemStanceContent>;
+  } | null> {
+    if (!this.goalLLM || !this.goalLLM.predictEntityStateDiff) return null;
+    try {
+      return await this.goalLLM.predictEntityStateDiff(userInput, startEntities);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 构造 expected_user_entity 实体
+   * - 如果 0a 有 user_entity + LLM 推了 diff：合并到 0a content 上
+   * - 如果 0a 有 user_entity + LLM 不可用：content 复制 0a（无差异）
+   * - 如果 0a 无 user_entity：content 为最小可用结构
+   *
+   * 合并语义（治本）：LLM 显式 undefined 等价于"未传"（保留 0a 值），避免 LLM diff 中的
+   * undefined 字段意外覆盖 0a 已有值。LLM 显式传值（null / 数字 / 字符串）才覆盖。
+   */
+  private buildExpectedUserEntity(
+    startUserEntity: DataEntity | undefined,
+    diff: Partial<UserEntityContent> | undefined,
+    now: number,
+  ): DataEntity {
+    const startContent = (startUserEntity?.content ?? {}) as Partial<UserEntityContent>;
+    const merged: Partial<UserEntityContent> = { ...startContent };
+    if (diff) {
+      for (const [k, v] of Object.entries(diff)) {
+        if (v !== undefined) {
+          // 显式传值（包括 null）→ 覆盖
+          (merged as Record<string, unknown>)[k] = v;
+        }
+        // undefined → 跳过，保留 startContent 值
+      }
+    }
+    // 自动设置 resolvedAt：仅在 LLM 完全省略 resolvedAt 字段 + currentIntent 推进时
+    if (diff?.currentIntent && !('resolvedAt' in diff)) {
+      merged.resolvedAt = now;
+    }
+    return {
+      id: `goal_expected_user_entity_${randomUUID().slice(0, 8)}`,
+      type: 'expected_user_entity',
+      content: merged as UserEntityContent,
+      provenance: { anchorId: 'anchor-analyzer', llm: !!diff },
+      verified: false,
+      dependencies: startUserEntity ? [startUserEntity.id] : [],
+      createdAt: now,
+      summary: diff
+        ? `Expected user state after task: ${diff.currentIntent ?? 'state advanced'}`
+        : 'Expected user state (no LLM diff, copy from 0a)',
+    };
+  }
+
+  /**
+   * 构造 expected_system_stance 实体（同治本合并语义）
+   */
+  private buildExpectedSystemStance(
+    startStance: DataEntity | undefined,
+    diff: Partial<SystemStanceContent> | undefined,
+    now: number,
+  ): DataEntity {
+    const startContent = (startStance?.content ?? { tone: 'friendly' }) as Partial<SystemStanceContent>;
+    const merged: Partial<SystemStanceContent> = { ...startContent };
+    if (diff) {
+      for (const [k, v] of Object.entries(diff)) {
+        if (v !== undefined) {
+          (merged as Record<string, unknown>)[k] = v;
+        }
+      }
+    }
+    return {
+      id: `goal_expected_system_stance_${randomUUID().slice(0, 8)}`,
+      type: 'expected_system_stance',
+      content: merged as SystemStanceContent,
+      provenance: { anchorId: 'anchor-analyzer', llm: !!diff },
+      verified: false,
+      dependencies: startStance ? [startStance.id] : [],
+      createdAt: now,
+      summary: diff
+        ? `Expected system stance: tone=${diff.tone ?? 'unchanged'}`
+        : 'Expected system stance (no LLM diff, copy from 0a)',
+    };
   }
 
   // ====================================================================

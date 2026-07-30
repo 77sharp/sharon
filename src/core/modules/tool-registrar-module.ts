@@ -14,7 +14,7 @@ import { exec } from 'node:child_process';
 import type { IModule, ModuleContext } from '../module-registry.js';
 import type { ToolModule } from '../module-registry.js';
 import type { AgentTool, ToolResult, ValidationResult, ToolExecutionContext } from '../../types/agent.js';
-import type { DataEntity } from '../anchor/types.js';
+import type { DataEntity, DataEntityType } from '../anchor/types.js';
 import type { EntityModule } from './entity-module.js';
 import type { LlmModule } from './llm-module.js';
 
@@ -29,9 +29,10 @@ export interface ToolCapability {
    * produces: 该能力产出的实体类型列表
    * consumes: 该能力消费的实体类型列表
    * RoutePlanner 优先用此做精确结构化匹配；缺失则回退到文本匹配
+   * spec structured-tool-matching：强类型化为 DataEntityType[]
    */
-  produces?: string[];
-  consumes?: string[];
+  produces?: DataEntityType[];
+  consumes?: DataEntityType[];
   /** 来源签名（可追溯性） */
   signature?: string;
 }
@@ -49,8 +50,8 @@ export interface ToolRegistrationRequest {
   /** 来源签名（标识来源可信度） */
   signature?: string;
   /** 能力边界声明：该工具产出/消费的实体类型 */
-  produces?: string[];
-  consumes?: string[];
+  produces?: DataEntityType[];
+  consumes?: DataEntityType[];
 }
 
 /** 注册结果 */
@@ -69,8 +70,8 @@ interface ToolCreationSpec {
     description?: string;
     required?: boolean;
   }>;
-  produces?: string[];
-  consumes?: string[];
+  produces?: DataEntityType[];
+  consumes?: DataEntityType[];
   shellCommand: string;
 }
 
@@ -80,6 +81,9 @@ const INTRINSIC_CAPABILITIES: ToolCapability[] = [
     name: 'generate_final_output',
     description: 'Generate final_output from user_input',
     kind: 'intrinsic',
+    // spec structured-tool-matching：内禀能力补全结构化声明
+    consumes: ['user_input'],
+    produces: ['final_output'],
   },
 ];
 
@@ -358,7 +362,28 @@ Rules:
    * 来源：parameters schema 字段名 → 实体类型
    * 优先于 description 文本匹配：精确类型 vs 模糊关键词
    */
-  private inferConsumes(tool: AgentTool): string[] | undefined {
+  /**
+   * spec structured-tool-matching：检查字符串是否为有效的 DataEntityType
+   * 用于推断结果的合法性校验
+   */
+  private static readonly VALID_ENTITY_TYPES: ReadonlySet<string> = new Set([
+    'user_input', 'user_entity', 'user_profile', 'system_stance',
+    'file', 'folder', 'document', 'tool_result', 'intermediate_data',
+    'draft_output', 'final_output', 'verification_report',
+    'tool_registration_request', 'tool_registered', 'tool_registration_rejected',
+    'expected_user_entity', 'expected_system_stance',
+  ]);
+
+  private static isValidEntityType(s: string): s is DataEntityType {
+    return ToolRegistrarModule.VALID_ENTITY_TYPES.has(s);
+  }
+
+  /**
+   * 启发式推断工具的 consumes（v1.2 扩展 — 语义级工具能力建模）
+   * 来源：参数名模式（file/input/query/prompt 等）→ 映射到 DataEntityType
+   * spec structured-tool-matching：返回 DataEntityType[]，过滤无效值
+   */
+  private inferConsumes(tool: AgentTool): DataEntityType[] | undefined {
     const paramNames = Object.keys(tool.parameters || {});
     const consumeHints: string[] = [];
     const hintMap: Record<string, string> = {
@@ -380,7 +405,11 @@ Rules:
       const key = p.toLowerCase();
       if (hintMap[key]) consumeHints.push(hintMap[key]);
     }
-    return consumeHints.length > 0 ? Array.from(new Set(consumeHints)) : undefined;
+    if (consumeHints.length === 0) return undefined;
+    // 去重并过滤无效值
+    const valid = Array.from(new Set(consumeHints))
+      .filter((s): s is DataEntityType => ToolRegistrarModule.isValidEntityType(s));
+    return valid.length > 0 ? valid : undefined;
   }
 
   /**
@@ -388,17 +417,18 @@ Rules:
    * 来源 1：name 模式 "xxx_to_yyy" → yyy
    * 来源 2：description 中 "to yyy" 模式
    * 来源 3：fallback 到 "intermediate_data"（保守假设）
+   * spec structured-tool-matching：返回 DataEntityType[]，过滤无效值
    */
-  private inferProduces(tool: AgentTool): string[] | undefined {
+  private inferProduces(tool: AgentTool): DataEntityType[] | undefined {
     // 模式 1: tool name "to" 模式
     const toMatch = tool.name.match(/_to_([a-z0-9_]+)$/i);
-    if (toMatch) {
-      return [toMatch[1]];
+    if (toMatch && ToolRegistrarModule.isValidEntityType(toMatch[1])) {
+      return [toMatch[1] as DataEntityType];
     }
     // 模式 2: description "to X" 模式
     const descMatch = (tool.description || '').match(/\b(?:to|into|as)\s+([a-z_][a-z0-9_]*)\b/i);
-    if (descMatch) {
-      return [descMatch[1].toLowerCase()];
+    if (descMatch && ToolRegistrarModule.isValidEntityType(descMatch[1].toLowerCase())) {
+      return [descMatch[1].toLowerCase() as DataEntityType];
     }
     return ['intermediate_data'];
   }
@@ -425,7 +455,17 @@ Rules:
       return { valid: false, reason: 'signature is required for traceability' };
     }
     if (!req.produces || req.produces.length === 0) {
-      return { valid: false, reason: 'produces must declare at least one output entity type' };
+      return {
+        valid: false,
+        reason: `Tool ${req.name} must declare produces as a non-empty array of valid DataEntityType`,
+      };
+    }
+    // spec structured-tool-matching：consumes 也必须声明（结构化匹配需要）
+    if (!req.consumes || req.consumes.length === 0) {
+      return {
+        valid: false,
+        reason: `Tool ${req.name} must declare consumes as a non-empty array of valid DataEntityType`,
+      };
     }
     return { valid: true };
   }

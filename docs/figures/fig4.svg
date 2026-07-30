@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="520" viewBox="0 0 760 520" font-family="SimSun, 宋体, serif">
+  <text x="380.0" y="28" text-anchor="middle" font-size="15" font-family="SimSun, 宋体, serif" fill="black">图4  子规划递归流程</text>
+  <rect x="220.0" y="70" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="380.0" y="100.0" text-anchor="middle" font-size="13" fill="black">开始：端点 (1a)(1b)</text>
+  <line x1="380.0" y1="120" x2="380.0" y2="146" stroke="black" stroke-width="1.2"/>
+  <polygon points="376.0,146 384.0,146 380.0,150" fill="black"/>
+  <rect x="220.0" y="150" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="380.0" y="169.0" text-anchor="middle" font-size="12" fill="black">情景状态锚点分析器</text>
+  <text x="380.0" y="187.0" text-anchor="middle" font-size="9" fill="black">分析 (1a)(1b) 两端数据实体</text>
+  <line x1="380.0" y1="200" x2="380.0" y2="226" stroke="black" stroke-width="1.2"/>
+  <polygon points="376.0,226 384.0,226 380.0,230" fill="black"/>
+  <rect x="220.0" y="230" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="380.0" y="249.0" text-anchor="middle" font-size="12" fill="black">任务路线规划器</text>
+  <text x="380.0" y="267.0" text-anchor="middle" font-size="9" fill="black">规划 1a→1b 可实现路径</text>
+  <line x1="380.0" y1="280" x2="380.0" y2="306" stroke="black" stroke-width="1.2"/>
+  <polygon points="376.0,306 384.0,306 380.0,310" fill="black"/>
+  <rect x="220.0" y="310" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="380.0" y="329.0" text-anchor="middle" font-size="12" fill="black">路线锚点规划器</text>
+  <text x="380.0" y="347.0" text-anchor="middle" font-size="9" fill="black">判定是否新增中间锚点 2a</text>
+  <line x1="380.0" y1="360" x2="380.0" y2="396" stroke="black" stroke-width="1.2"/>
+  <polygon points="376.0,396 384.0,396 380.0,400" fill="black"/>
+  <polygon points="380.0,400.0 470.0,435.0 380.0,470.0 290.0,435.0" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="380.0" y="440.0" text-anchor="middle" font-size="12" font-family="SimSun, 宋体, serif" fill="black">需要新增锚点?</text>
+  <line x1="290.0" y1="435.0" x2="280.0" y2="435.0" stroke="black" stroke-width="1.2"/>
+  <line x1="280.0" y1="435.0" x2="280.0" y2="495.0" stroke="black" stroke-width="1.2"/>
+  <polygon points="276.0,491.0 284.0,491.0 280.0,495.0" fill="black"/>
+  <text x="280.0" y="427.0" text-anchor="end" font-size="12" font-family="SimSun, 宋体, serif" fill="black">是</text>
+  <rect x="120" y="495.0" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="280.0" y="514.0" text-anchor="middle" font-size="12" fill="black">递归子规划</text>
+  <text x="280.0" y="532.0" text-anchor="middle" font-size="9" fill="black">(1a)(2a) 与 (2a)(1b)</text>
+  <line x1="470.0" y1="435.0" x2="480.0" y2="435.0" stroke="black" stroke-width="1.2"/>
+  <line x1="480.0" y1="435.0" x2="480.0" y2="495.0" stroke="black" stroke-width="1.2"/>
+  <polygon points="476.0,491.0 484.0,491.0 480.0,495.0" fill="black"/>
+  <text x="480.0" y="427.0" text-anchor="start" font-size="12" font-family="SimSun, 宋体, serif" fill="black">否</text>
+  <rect x="320" y="495.0" width="320" height="50" fill="white" stroke="black" stroke-width="1.2"/>
+  <text x="480.0" y="514.0" text-anchor="middle" font-size="12" fill="black">路径确认可行</text>
+  <text x="480.0" y="532.0" text-anchor="middle" font-size="9" fill="black">结束本层规划</text>
+  <text x="380.0" y="505" text-anchor="middle" font-size="11" font-family="SimSun, 宋体, serif" fill="black">递归直到所有路径确认可行；maxDepth=2 保证有限步终止</text>
+</svg>

@@ -252,13 +252,9 @@ export function deriveAnchorRequirement(
       mustExist: req.mustExist,
       description: req.description,
     })),
-    qualityConstraints: options?.qualityConstraints ?? {
-      maxLLMRefusalCount: 0,
-      maxLLMEmptyCount: 0,
-      maxToolFailureRate: 0.3,
-      minConfidence: 0.5,
-      requireActualAnswer: true,
-    },
+    // spec eliminate-string-hardcoding Task 6：内嵌默认值已移除
+    // qualityConstraints 现在仅作为可选 hint 传入 LLM prompt
+    qualityConstraints: options?.qualityConstraints ?? {},
   };
 }
 
@@ -333,29 +329,34 @@ export interface TransitionRecordingConfig {
 // ============================================================================
 
 /**
- * 常用反问/拒绝回答模式
- * 检测 LLM 输出是否仅为"如何让我帮你..."而无实质回答
- */
-export const REFUSAL_PATTERNS: RegExp[] = [
-  /i'?d love to help/i,
-  /how can i assist you/i,
-  /i can help you with/i,
-  /i'm here to help/i,
-  /我可以帮你/i,
-  /请告诉我你需要什么/i,
-  /你想要我做什么/i,
-  /how may i help/i,
-  /what can i do for you/i,
-  /feel free to ask/i,
-  /please let me know/i,
-];
-
-/**
  * 检测文本是否为反问/拒绝回答
+ *
+ * spec eliminate-string-hardcoding Task 4：
+ * - 内嵌 11 个正则模式已移除
+ * - 模式从 `.sharon/config.json` 的 `review.refusalPatterns` 加载（默认空数组）
+ * - LLM 主导审查（semantic_match 维度）已替代此函数作为主判定
+ * - 此函数保留为可选辅助：用户可配置自定义模式
  */
-export function detectRefusal(text: string): boolean {
+export function detectRefusal(text: string, patterns?: RegExp[]): boolean {
   if (!text) return false;
   const trimmed = text.trim();
   if (trimmed.length === 0) return false;
-  return REFUSAL_PATTERNS.some((p) => p.test(trimmed));
+  const activePatterns = patterns ?? loadRefusalPatterns();
+  if (activePatterns.length === 0) return false;
+  return activePatterns.some((p) => p.test(trimmed));
+}
+
+/** 从 config 加载反问模式（默认空数组） */
+function loadRefusalPatterns(): RegExp[] {
+  try {
+    const configModule = require('../config/config-loader.js') as {
+      loadConfig: (root?: string) => {
+        review: { refusalPatterns: string[] };
+      };
+    };
+    const cfg = configModule.loadConfig();
+    return (cfg.review.refusalPatterns ?? []).map((p) => new RegExp(p));
+  } catch {
+    return [];
+  }
 }

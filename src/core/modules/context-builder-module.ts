@@ -24,7 +24,16 @@ export function entityToMessage(entity: DataEntity): Message | undefined {
 
   switch (entity.type) {
     case 'user_input':
+      // spec fix-user-input-cumulative：跳过已过时的 user_input
+      // 同一会话内多个 user_input 累积时，旧实体被标 stale，仅保留最新输入
+      if (entity.stale === true) return undefined;
       return { role: 'user', content: textContent };
+    case 'user_entity':
+    case 'system_stance':
+      // 状态实体不进 messages（避免 user_entity.inputHistory 累积污染 LLM 历史）。
+      // 这些信息已通过 systemStance / userEntity 注入到 system prompt 的
+      // "# Stance" / "# User" 区段，这里直接跳过。
+      return undefined;
     case 'draft_output':
     case 'final_output':
       // final_output 是上一轮 draft_output 经 stance 转换后的最终输出（理念 1：跨任务状态衔接）
@@ -168,8 +177,16 @@ export class ContextBuilderModule implements IModule {
     const guidance = transition.promptTemplate
       ? `\n\n# Anchor Goal\n${transition.promptTemplate}`
       : '';
-    const stanceDirective = systemStance
-      ? `\n\n# Stance\n${typeof systemStance.content === 'string' ? systemStance.content : JSON.stringify(systemStance.content)}`
+    const stanceDirective = systemStance ? this.formatStanceDirective(systemStance) : '';
+
+    // spec fix-user-input-cumulative v2：把 user_entity 的"当前状态"（不含 inputHistory）注入到 system prompt。
+    // 原因：entityToMessage 已让 user_entity 不再进 messages（避免 inputHistory 累积污染 LLM），
+    // 但 LLM 仍需要知道"用户最近的输入和意图"才能正确响应。
+    // 这里从 entities 列表中找 user_entity（不传 userEntity 参数是为了减少调用方耦合），
+    // 只暴露 lastInput / currentIntent / pendingQuestion 三个关键字段，**绝不暴露 inputHistory**。
+    const userEntityForSystemPrompt = entities.find((e) => e.type === 'user_entity');
+    const userStateDirective = userEntityForSystemPrompt
+      ? this.buildUserStateDirective(userEntityForSystemPrompt)
       : '';
 
     // Part II Task 22 治本 C：Transition Context Header
@@ -184,7 +201,7 @@ export class ContextBuilderModule implements IModule {
     // 实测：LLM 在累积上下文过载后会忘记原始任务目标。
     const progressContext = this.buildEFSMProgressContext(params.efsmProgress);
 
-    const system = baseSystem + transitionContext + progressContext + guidance + stanceDirective;
+    const system = baseSystem + transitionContext + progressContext + guidance + userStateDirective + stanceDirective;
 
     // 4. 按 importance 排序实体
     // Part II Task 17 集成：从 transition.inputEntity / outputEntity 构造 taskContext，
@@ -265,6 +282,121 @@ export class ContextBuilderModule implements IModule {
     }
 
     return { system, messages };
+  }
+
+  /**
+   * 构建 user_entity 的"当前状态"system 注入（spec fix-user-input-cumulative v2）
+   *
+   * 只暴露 lastInput / currentIntent / pendingQuestion 三个**当前状态字段**，
+   * 绝不暴露 inputHistory（那会包含历史多轮输入，导致 LLM 把"你好"当成当前问题）。
+   *
+   * @returns system prompt 注入字符串（带换行前缀），无 user_entity 时返回 ''
+   */
+  private buildUserStateDirective(userEntity: DataEntity): string {
+    if (!userEntity || typeof userEntity.content !== 'object' || !userEntity.content) {
+      return '';
+    }
+    const content = userEntity.content as Record<string, unknown>;
+    const lastInput = typeof content.lastInput === 'string' ? content.lastInput : '';
+    const currentIntent = typeof content.currentIntent === 'string' ? content.currentIntent : '';
+    const pendingQuestion = typeof content.pendingQuestion === 'string' ? content.pendingQuestion : '';
+    // 只在有内容时输出
+    if (!lastInput && !currentIntent && !pendingQuestion) return '';
+    const lines: string[] = ['# User State (current)'];
+    if (lastInput) lines.push(`Latest user input: ${lastInput}`);
+    if (currentIntent) lines.push(`Current intent: ${currentIntent}`);
+    if (pendingQuestion) lines.push(`Pending question: ${pendingQuestion}`);
+    lines.push(
+      'NOTE: This is the user\'s CURRENT state only. Earlier inputs in the conversation are NOT your current task — focus on the most recent input above.',
+    );
+    return '\n\n' + lines.join('\n');
+  }
+
+  /**
+   * 格式化 system_stance 为 LLM 友好的多行文本（v1.4 spec time-aware-stance）
+   *
+   * 改进点：
+   * 1. 时间字段（currentTime / currentTimeHuman / timezone）放最前面，LLM 视觉焦点优先
+   * 2. 环境元信息（workspace / os / nodeVersion）放在第二段，对话场景多数不关心
+   * 3. 用户自定义 baseline 字段（tone / persona 等）原样保留
+   * 4. 不再使用 JSON.stringify（小模型解析 JSON 容易出错，且浪费 token）
+   *
+   * 旧格式（v1.3）：
+   *   # Stance
+   *   {"currentTime":"2026-07-26T14:30:00.000Z","currentTimeHuman":"2026-07-26 22:30:00 星期日",...}
+   *
+   * 新格式（v1.4）：
+   *   # Current Context
+   *   - Now: 2026-07-26 22:30:00 星期日 (Asia/Shanghai)
+   *   - ISO:  2026-07-26T14:30:00.000Z
+   *   - Environment: /home/mulin/workspace/sharon | linux x64 | node v20.x
+   *   - Tone: gentle-and-quiet (auto: late-night)
+   */
+  private formatStanceDirective(systemStance: DataEntity): string {
+    const raw = systemStance.content;
+    if (typeof raw === 'string') {
+      return `\n\n# Current Context\n${raw}`;
+    }
+    if (!raw || typeof raw !== 'object') return '';
+
+    const content = raw as Record<string, unknown>;
+    const lines: string[] = ['# Current Context'];
+
+    // 0) v1.4 spec identity-aware-stance：identity 字段放最前（核心防角色扮演）
+    if (typeof content.identity === 'string' && content.identity.trim().length > 0) {
+      lines.push('⚠️ ' + content.identity.trim());
+      lines.push('NEVER pretend to be a human or claim physical activities (drinking tea, eating, sleeping, etc.).');
+    }
+
+    // 1) 时间字段（核心，视觉焦点）
+    if (typeof content.currentTimeHuman === 'string') {
+      const tz = typeof content.timezone === 'string' ? ` (${content.timezone})` : '';
+      lines.push(`- Now: ${content.currentTimeHuman}${tz}`);
+    }
+    if (typeof content.currentTime === 'string') {
+      lines.push(`- ISO:  ${content.currentTime}`);
+    }
+
+    // 1.5) v1.4 spec time-aware-stance：时段 + tone 推断（让 LLM 一眼看到）
+    if (typeof content.timeOfDay === 'string') {
+      const tone = typeof content.suggestedTone === 'string' ? content.suggestedTone : '';
+      const auto = content.toneAutoInferred === true ? ' (auto)' : ' (user-set)';
+      if (tone) {
+        lines.push(`- Time of day: ${content.timeOfDay} → recommended tone: ${tone}${auto}`);
+      } else {
+        lines.push(`- Time of day: ${content.timeOfDay}`);
+      }
+    }
+
+    // 2) 环境元信息
+    if (content.environment && typeof content.environment === 'object') {
+      const env = content.environment as Record<string, unknown>;
+      const parts: string[] = [];
+      if (typeof env.workspace === 'string') parts.push(env.workspace);
+      if (typeof env.os === 'string') parts.push(env.os);
+      if (typeof env.nodeVersion === 'string') parts.push(`node ${env.nodeVersion}`);
+      if (parts.length > 0) {
+        lines.push(`- Environment: ${parts.join(' | ')}`);
+      }
+    }
+
+    // 3) 用户自定义 baseline 字段（除时间/环境/时段推断/identity 外的字段）
+    const skipKeys = new Set([
+      'currentTime', 'currentTimeHuman', 'timezone', 'environment',
+      'timeOfDay', 'suggestedTone', 'toneAutoInferred',  // v1.4 spec time-aware-stance
+      'identity',  // v1.4 spec identity-aware-stance：已单独置顶
+    ]);
+    for (const [key, value] of Object.entries(content)) {
+      if (skipKeys.has(key)) continue;
+      if (value === undefined || value === null) continue;
+      const display = typeof value === 'string' ? value : JSON.stringify(value);
+      // 键名首字母大写（更友好）
+      const label = key.charAt(0).toUpperCase() + key.slice(1);
+      lines.push(`- ${label}: ${display}`);
+    }
+
+    if (lines.length === 1) return '';
+    return '\n\n' + lines.join('\n');
   }
 
   /**

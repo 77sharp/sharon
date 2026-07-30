@@ -31,6 +31,11 @@ export function createDataEntity(options: {
 export interface AnchorContextImplOptions {
   /** 该锚点对应的用户实体（可选，未提供则自动查找/创建） */
   userEntity?: DataEntity;
+  /**
+   * 锚点进入前的 user_entity 快照（理念 10：用于状态差异验证）
+   * 调用方从 lastSystemState.user 注入
+   */
+  previousUserEntity?: DataEntity;
   /** 该锚点对应的系统立场实体（可选，未提供则自动查找/创建） */
   systemStanceEntity?: DataEntity;
 }
@@ -53,6 +58,11 @@ export class AnchorContextImpl implements AnchorContext {
   preStanceOutput?: DataEntity;
   /** 该锚点对应的用户实体（理念 10） */
   userEntity: DataEntity;
+  /**
+   * 锚点进入前的 user_entity 快照（理念 10：用于状态差异验证）
+   * 由调用方从 lastSystemState.user 注入
+   */
+  previousUserEntity?: DataEntity;
   /** 该锚点对应的系统立场实体（理念 10） */
   systemStanceEntity: DataEntity;
   roundCount: number = 0;
@@ -79,6 +89,7 @@ export class AnchorContextImpl implements AnchorContext {
     // 理念 10：每个锚点维护各自的用户实体与系统立场实体
     // 先解析（可能向仓库补充默认实体），再快照 entities，保证 entities 一致
     this.userEntity = this.resolveUserEntity(repository, options?.userEntity);
+    this.previousUserEntity = options?.previousUserEntity;
     this.systemStanceEntity = this.resolveSystemStanceEntity(
       repository,
       sessionId,
@@ -90,21 +101,26 @@ export class AnchorContextImpl implements AnchorContext {
   }
 
   /**
-   * 解析该锚点的用户实体：
+   * 解析该锚点的用户实体（理念 10：独立持久化的用户主体）：
    * 1. 调用方显式提供则直接使用
-   * 2. 否则从仓库中查找已存在的 user_input 实体
-   * 3. 仓库中也没有时创建一个默认用户实体并加入仓库
+   * 2. 否则从仓库中查找已存在的 user_entity 实体
+   * 3. 仓库中也没有时创建一个默认 user_entity 并加入仓库
    */
   private resolveUserEntity(repository: EntityRepository, provided?: DataEntity): DataEntity {
     if (provided) return provided;
-    const existing = repository.findByType('user_input');
+    const existing = repository.findByType('user_entity');
     if (existing.length > 0) return existing[existing.length - 1];
     const created = createDataEntity({
-      type: 'user_input',
-      content: '',
+      type: 'user_entity',
+      content: {
+        profile: {},
+        lastInput: '',
+        inputHistory: [],
+        currentIntent: '',
+      },
       provenance: { anchorId: this.anchor.id, llm: false },
       verified: true,
-      summary: `Default user_input for anchor ${this.anchor.id}`,
+      summary: `Default user_entity for anchor ${this.anchor.id}`,
     });
     repository.add(created);
     return created;
@@ -135,7 +151,13 @@ export class AnchorContextImpl implements AnchorContext {
     return created;
   }
 
-  /** 按 anchor.inputEntities 从仓库筛选输入实体 */
+  /**
+   * 按 anchor.inputEntities 从仓库筛选输入实体
+   *
+   * spec fix-user-input-cumulative：每个 req.type 只取 createdAt 最大的实体（最新一条）。
+   * 原因：旧实现返回所有匹配实体，导致历史 user_input 累积污染上下文。
+   * 每个 type 分组排序后取第一条最新实体，避免把已过时的 user_input/file 等带入锚点。
+   */
   private filterInputs(): DataEntity[] {
     const requirements = this.anchor.inputEntities;
     if (requirements.length === 0) {
@@ -143,9 +165,16 @@ export class AnchorContextImpl implements AnchorContext {
     }
 
     const allEntities = this.repository.getAll();
-    return allEntities.filter((entity) =>
-      requirements.some((req) => req.type === entity.type)
-    );
+    return requirements
+      .map((req) => {
+        const matches = allEntities.filter((entity) => entity.type === req.type);
+        if (matches.length === 0) return undefined;
+        // spec fix-user-input-cumulative：同 type 按 createdAt 降序，取最新一条
+        return matches.reduce((latest, current) =>
+          current.createdAt > latest.createdAt ? current : latest,
+        );
+      })
+      .filter((entity): entity is DataEntity => entity !== undefined);
   }
 
   /** 添加中间实体 */

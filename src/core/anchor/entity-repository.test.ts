@@ -105,7 +105,11 @@ describe('EntityRepositoryImpl', () => {
 
   describe('captureState/restoreState (Part I Task 4 状态快照)', () => {
     it('captureState 返回完整 SystemState（含 stateId / capturedAt / entities / stance / user）', () => {
-      const e1 = createEntity({ id: 'e1', type: 'user_input', content: 'hi' });
+      const e1 = createEntity({
+        id: 'e1',
+        type: 'user_entity',
+        content: { profile: {}, lastInput: 'hi', inputHistory: [], currentIntent: 'hi' },
+      });
       const e2 = createEntity({ id: 'e2', type: 'draft_output' });
       const stance = createEntity({ id: 's1', type: 'system_stance', content: { tone: 'friendly' } });
       repo.add(e1);
@@ -121,19 +125,30 @@ describe('EntityRepositoryImpl', () => {
       // stance 字段正确提取
       expect(state.stance.id).toBe('s1');
       expect(state.stance.type).toBe('system_stance');
-      // user 字段退而求其次为 user_input
+      // user 字段指向 user_entity 实体
       expect(state.user.id).toBe('e1');
-      expect(state.user.type).toBe('user_input');
+      expect(state.user.type).toBe('user_entity');
       // workspace 默认为空（内存实现）
       expect(state.workspace.files).toBeInstanceOf(Map);
       expect(state.workspace.files.size).toBe(0);
     });
 
     it('captureState 无 system_stance 时自动创建空 stance 实体', () => {
-      repo.add(createEntity({ id: 'e1', type: 'user_input' }));
+      repo.add(createEntity({
+        id: 'e1',
+        type: 'user_entity',
+        content: { profile: {}, lastInput: '', inputHistory: [], currentIntent: '' },
+      }));
       const state = repo.captureState();
       expect(state.stance.type).toBe('system_stance');
       expect(state.stance.id).toMatch(/^empty_system_stance_/);
+    });
+
+    it('captureState 无 user_entity 时自动创建空 user_entity 占位', () => {
+      const state = repo.captureState();
+      expect(state.user.type).toBe('user_entity');
+      expect(state.user.id).toMatch(/^empty_user_entity_/);
+      expect((state.user.content as { profile: unknown }).profile).toEqual({});
     });
 
     it('restoreState 完整恢复 entities（删除新加的、还原旧的）', () => {

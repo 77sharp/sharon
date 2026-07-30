@@ -3,7 +3,7 @@
  * 为 DataEntity 计算 0-1 的重要性分数
  *
  * 评分规则（启发式）：
- * - user_input / system_stance = 1.0
+ * - user_input / system_stance / user_entity = 1.0
  * - final_output = 0.9
  * - user_profile = 0.85
  * - draft_output = 0.7
@@ -17,7 +17,10 @@ import type { DataEntity, DataEntityType } from './types.js';
 
 const TYPE_BASE: Record<DataEntityType, number> = {
   user_input: 1.0,
+  user_entity: 1.0,
   system_stance: 1.0,
+  expected_user_entity: 1.0,   // 0b 预期用户状态（理念 10：自然语言任务成功的判定基准）
+  expected_system_stance: 1.0, // 0b 预期系统语气状态
   user_profile: 0.85,
   final_output: 0.9,
   draft_output: 0.7,
@@ -181,9 +184,20 @@ export class ImportanceScorer {
     });
   }
 
-  /** 按重要性排序（降序） */
+  /**
+   * 按重要性排序（降序）
+   * spec fix-user-input-cumulative Task 5：二级 tie-break 按 createdAt 降序
+   * - 主排序键：importance 降序（数值大者优先）
+   * - 二级排序键：createdAt 降序（最新者优先；处理 importance 相同时多轮 user_input
+   *   累积导致 LLM 看到旧输入的问题——同 type 同分数时让最新一条排前面进入 context）
+   */
   sortByImportance(entities: DataEntity[]): DataEntity[] {
-    return [...entities].sort((a, b) => (b.importance ?? 0) - (a.importance ?? 0));
+    return [...entities].sort((a, b) => {
+      const impDiff = (b.importance ?? 0) - (a.importance ?? 0);
+      if (impDiff !== 0) return impDiff;
+      // tie-break：createdAt 降序（最新优先）
+      return (b.createdAt ?? 0) - (a.createdAt ?? 0);
+    });
   }
 }
 

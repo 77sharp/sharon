@@ -5,6 +5,7 @@
 
 import type { Tool } from './api.js';
 import type { ZodSchema } from 'zod';
+import type { DataEntityType } from '../core/anchor/types.js';
 
 /**
  * Agent 工具接口
@@ -43,16 +44,18 @@ export interface AgentTool {
   /**
    * 工具消费的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
    * 用于 RoutePlanner 做精确结构化匹配：tool.consumes ⊇ startTypes
-   * 若不提供，回退到文本包含匹配（兼容现有行为）
+   * spec structured-tool-matching：强类型化为 DataEntityType[]
+   * 缺失时 ToolRegistrarModule 强验证会拒绝注册
    */
-  consumes?: string[];
+  consumes?: DataEntityType[];
 
   /**
    * 工具产出的实体类型列表（v1.2 扩展 — 语义级工具能力建模）
    * 用于 RoutePlanner 做精确结构化匹配：tool.produces ⊇ goalTypes
-   * 若不提供，回退到文本包含匹配（兼容现有行为）
+   * spec structured-tool-matching：强类型化为 DataEntityType[]
+   * 缺失时 ToolRegistrarModule 强验证会拒绝注册
    */
-  produces?: string[];
+  produces?: DataEntityType[];
 }
 
 /**
@@ -375,6 +378,9 @@ export interface EFSMGraphEventData {
     summary: string;
     provenance: { anchorId: string; tool?: string; llm?: boolean };
     verified: boolean;
+    // v1.4 spec time-aware-stance：可选的 content 和 updatedAt（Stance Tab 用）
+    content?: unknown;
+    updatedAt?: number;
   };
   /** 当前活跃锚点 ID */
   activeAnchorId?: string;

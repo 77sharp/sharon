@@ -54,7 +54,7 @@ function createLlmMock(planningResponse: string): LlmModule {
 }
 
 /** 构造一个未初始化的模块并手动注入 LlmModule（绕过 ModuleRegistry） */
-function createModule(llm: LlmModule, tools: { name: string; description: string; kind?: 'tool' | 'intrinsic' }[]): AnchorPlannerModule {
+function createModule(llm: LlmModule, tools: { name: string; description: string; kind?: 'tool' | 'intrinsic'; produces?: string[]; consumes?: string[] }[]): AnchorPlannerModule {
   const mod = new AnchorPlannerModule();
   // 模拟 initialize：注入 llm 与工具注册表
   // 直接调用内部 initialize 不便（需 ModuleContext），这里通过 plan 前置反射注入
@@ -323,5 +323,119 @@ describe('AnchorPlannerModule', () => {
     expect(efsm.anchors.length).toBeLessThanOrEqual(5);
     // LLM 调用次数应被严格控制（治本 C 拦截）
     expect(callCount).toBeLessThanOrEqual(6); // maxSegments + 1 容差
+  });
+});
+
+/**
+ * planMultiEntity 集成测试（理念 9 治本：StateDiff 拆 3 维）
+ */
+describe('AnchorPlannerModule.planMultiEntity', () => {
+  it('基础场景：0a 多实体 → 0b 多实体，生成 EFSM 含 modification + addition 锚点', async () => {
+    const llm = createLlmMock('[]');
+    const mod = createModule(llm, [
+      // modification: user_entity → expected_user_entity
+      { name: 'advance_user_state', description: 'Advance user state', produces: ['user_entity'], consumes: ['user_input'] },
+      // addition: → draft_output
+      { name: 'generate_draft', description: 'Generate draft_output from user_input', produces: ['draft_output'], consumes: ['user_input'] },
+    ]);
+
+    const startEntities = [
+      createEntity({ id: 'u1', type: 'user_input', content: '查天气', summary: 'user input' }),
+      createEntity({ id: 'u2', type: 'user_entity', content: { currentIntent: 'ask weather' }, summary: 'user state' }),
+      createEntity({ id: 's1', type: 'system_stance', content: { tone: 'friendly' }, summary: 'system tone' }),
+    ];
+    const goalEntities = [
+      createEntity({ id: 'u1', type: 'user_input', content: '查天气', summary: 'user input' }),
+      createEntity({ id: 'u2', type: 'user_entity', content: { currentIntent: 'weather answered' }, summary: 'user state' }),
+      createEntity({ id: 's1', type: 'system_stance', content: { tone: 'friendly' }, summary: 'system tone' }),
+      createEntity({ id: 'g1', type: 'draft_output', content: 'reply text', summary: 'reply text' }),
+    ];
+
+    const { efsm, planResult } = await mod.planMultiEntity(startEntities, goalEntities);
+
+    // EFSM 结构正确
+    expect(efsm.anchors.length).toBeGreaterThan(0);
+    expect(efsm.transitions.length).toBe(efsm.anchors.length - 1);
+    expect(efsm.start).toBe(efsm.anchors[0].id);
+
+    // StateDiff 分类正确
+    expect(planResult.stateDiffResult.stateDiff.modifications.length).toBeGreaterThanOrEqual(1);
+    expect(planResult.stateDiffResult.stateDiff.additions.length).toBe(1);
+    expect(planResult.stateDiffResult.stateDiff.additions[0].type).toBe('draft_output');
+
+    // 全部有工具覆盖
+    expect(planResult.uncovered.additions).toHaveLength(0);
+  });
+
+  it('unchanged 全部：回退到 plan() 单对', async () => {
+    const llm = createLlmMock('[]');
+    const mod = createModule(llm, [
+      { name: 'generate_final_output', description: 'Generate final_output from user_input' },
+    ]);
+
+    const entities = [
+      createEntity({ id: 'u1', type: 'user_input', content: 'hi' }),
+      createEntity({ id: 'u2', type: 'user_entity', content: { x: 1 } }),
+    ];
+    // 0a == 0b：完全相同 → unchanged
+    const { efsm, planResult } = await mod.planMultiEntity(entities, entities);
+
+    // StateDiff: 全部 unchanged
+    expect(planResult.stateDiffResult.stateDiff.unchanged).toHaveLength(2);
+    expect(planResult.stateDiffResult.stateDiff.modifications).toHaveLength(0);
+    expect(planResult.stateDiffResult.stateDiff.additions).toHaveLength(0);
+    // 回退到 plan()，EFSM 仍然有效
+    expect(efsm.anchors.length).toBeGreaterThan(0);
+  });
+
+  it('addition 缺工具：uncovered 标记 + EFSM 仍然生成（用 planAddition fallback）', async () => {
+    const llm = createLlmMock('[]');
+    const mod = createModule(llm, [
+      // 只有 user_input → user_entity 工具，没有 produce document 的工具
+      { name: 'a', description: 'a', produces: ['user_entity'], consumes: ['user_input'] },
+    ]);
+
+    const startEntities = [createEntity({ id: 'u1', type: 'user_input', content: 'hi' })];
+    const goalEntities = [
+      createEntity({ id: 'u1', type: 'user_input', content: 'hi' }),
+      createEntity({ id: 'g1', type: 'document', content: 'new doc', summary: 'new doc' }),
+    ];
+
+    const { planResult } = await mod.planMultiEntity(startEntities, goalEntities);
+    // addition 缺工具
+    expect(planResult.uncovered.additions).toHaveLength(1);
+    expect(planResult.uncovered.additions[0].type).toBe('document');
+    // direct=false
+    expect(planResult.stateDiffResult.direct).toBe(false);
+  });
+
+  it('集成 StateDiff：modification 内容变化可识别', async () => {
+    const llm = createLlmMock('[]');
+    const mod = createModule(llm, [
+      { name: 'advance_state', description: 'Advance state', produces: ['user_entity'], consumes: ['user_input'] },
+      { name: 'gen_draft', description: 'Gen draft', produces: ['draft_output'], consumes: ['user_input'] },
+    ]);
+
+    const startEntities = [
+      createEntity({ id: 'u1', type: 'user_input', content: 'hi', summary: 'user input' }),
+      createEntity({ id: 'u2', type: 'user_entity', content: { currentIntent: 'old intent' }, summary: 'user state' }),
+    ];
+    const goalEntities = [
+      createEntity({ id: 'u1', type: 'user_input', content: 'hi', summary: 'user input' }),
+      // user_entity 同 id + content 变化 → modification
+      createEntity({ id: 'u2', type: 'user_entity', content: { currentIntent: 'new intent' }, summary: 'user state' }),
+      // draft_output addition
+      createEntity({ id: 'g1', type: 'draft_output', content: 'reply', summary: 'reply' }),
+    ];
+
+    const { planResult } = await mod.planMultiEntity(startEntities, goalEntities);
+    // 1 modification（user_entity content 变化）
+    expect(planResult.stateDiffResult.stateDiff.modifications).toHaveLength(1);
+    expect(planResult.stateDiffResult.stateDiff.modifications[0].before.content).toEqual({ currentIntent: 'old intent' });
+    expect(planResult.stateDiffResult.stateDiff.modifications[0].after.content).toEqual({ currentIntent: 'new intent' });
+    // 1 addition（draft_output）
+    expect(planResult.stateDiffResult.stateDiff.additions).toHaveLength(1);
+    // 1 unchanged（user_input）
+    expect(planResult.stateDiffResult.stateDiff.unchanged).toHaveLength(1);
   });
 });

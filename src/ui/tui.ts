@@ -113,8 +113,6 @@ export class SharonTUI {
     this.writeln(theme.header(`╔${border}╗`));
     this.writeln(theme.header('║    欢迎进入sharon本地模型执行框架    ║'));
     this.writeln(theme.header(`╚${border}╝`));
-    // v1.4 Part III：第一原则 banner（锚点=状态，路径=执行）
-    this.writeln(theme.dim('── 第一原则：锚点 = 状态记录点（不执行）；路径 = 任务执行轨迹 ──'));
     this.writeln();
   }
 
@@ -175,15 +173,14 @@ export class SharonTUI {
   }
 
   /**
-   * 打印流程展示卡片（设计理念 → 代码落点 → 现场数据）
+   * 打印流程展示卡片（简化版：只显示实际流程信息，不显示"理念 N"标签 / 文档原文描述）
    *
    * 视觉风格：
-   * - 顶部：带颜色的标签条（理念编号 + 状态图标 + 短标题）
-   * - 中部：换行缩进的理念描述
-   * - 底部：可选的现场数据列表（每行一个）
+   * - 单行：`○ 标题 · 状态`（无框线、无 description）
+   * - context 现场数据：缩进项目列表
    */
   private printFlowStep(data: FlowStepEventData): void {
-    // 状态 → 颜色 + 图标
+    // 状态 → 颜色 + 图标 + 文字
     const statusMap: Record<FlowStepEventData['status'], { color: (t: string) => string; icon: string; label: string }> = {
       start: { color: theme.accent, icon: '○', label: '开始' },
       progress: { color: theme.accentSoft, icon: '●', label: '进行中' },
@@ -194,50 +191,16 @@ export class SharonTUI {
     };
     const s = statusMap[data.status];
 
-    // 标签：理念/步骤编号（v1.4 Part III：4 步字符串标签 + 旧 number 兼容）
-    let tag: string;
-    if (data.concept) {
-      tag = `理念 ${data.concept}`;
-    } else if (data.step !== undefined) {
-      const stepKey = String(data.step);
-      let stepLabel: string;
-      if (typeof data.step === 'number') {
-        // 数字 step = 规划概念（1-6），不是内循环步骤
-        stepLabel = SharonTUI.PLANNING_STEP_LABEL[data.step] || `规划步骤 ${data.step}`;
-      } else {
-        stepLabel = SharonTUI.STEP_LABEL[stepKey] || stepKey;
-      }
-      tag = stepLabel;
-    } else {
-      tag = '阶段';
-    }
-
-    // 顶部标签条
-    const width = getTermWidth();
-    const innerWidth = Math.max(20, width - 2);
-    const tagBar = ` ${s.icon} ${theme.bold(s.color(tag))} ${theme.dim('·')} ${s.color(data.title)} ${theme.dim('·')} ${theme.dim(s.label)} `;
+    // 单行标签：图标 + 标题 + 状态（无理念 N 标签，无 description）
     this.writeln();
-    this.writeln(theme.border('┌─') + tagBar + theme.border('─'.repeat(Math.max(2, innerWidth - stripAnsi(tagBar).length - 1)) + '┐'));
+    this.writeln(` ${s.icon} ${s.color(data.title)} ${theme.dim('·')} ${theme.dim(s.label)}`);
 
-    // 描述
-    const descLines = wrapText(data.description, innerWidth - 2);
-    for (const line of descLines) {
-      this.writeln(theme.border('│') + ` ${s.color(line)} ` + theme.border('│'));
-    }
-
-    // 现场数据
+    // 现场数据：缩进项目列表（保留有用的执行信息）
     if (data.context && data.context.length > 0) {
-      this.writeln(theme.border('│') + ` ${theme.dim('─'.repeat(innerWidth - 2))} ` + theme.border('│'));
       for (const ctx of data.context) {
-        const ctxLines = wrapText('• ' + ctx, innerWidth - 4);
-        for (const line of ctxLines) {
-          this.writeln(theme.border('│') + `   ${theme.dim(line)} ` + theme.border('│'));
-        }
+        this.writeln(`   ${theme.dim('•')} ${ctx}`);
       }
     }
-
-    // 底部
-    this.writeln(theme.border('└' + '─'.repeat(innerWidth) + '┘'));
   }
 
   /**

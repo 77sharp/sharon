@@ -515,6 +515,65 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
 .ss-stack-meta { font-size: 11px; color: var(--text-tertiary); padding: 8px 4px; margin-bottom: 6px; display: flex; gap: 14px; }
 .ss-stack-meta strong { color: var(--text); font-weight: 600; }
 
+/* Stance Tab（v1.4 spec time-aware-stance） */
+.stance-now-banner {
+  background: linear-gradient(135deg, #FEF3C7 0%, #FDE68A 100%);
+  border: 1px solid #F59E0B;
+  border-radius: 8px;
+  padding: 14px 18px;
+  margin-bottom: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+}
+.stance-now-banner .stance-now-label { font-size: 11px; color: #92400E; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px; }
+.stance-now-banner .stance-now-time { font-size: 18px; color: #78350F; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stance-now-banner .stance-now-tz { font-size: 12px; color: #B45309; margin-left: 8px; font-weight: 500; }
+.stance-now-banner .stance-now-meta { font-size: 11px; color: #B45309; margin-top: 6px; font-family: monospace; }
+.stance-content { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+.stance-section {
+  background: #FAFAFA;
+  border: 1px solid #E5E7EB;
+  border-radius: 6px;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+}
+.stance-section-title { font-size: 11px; color: var(--text-tertiary); font-weight: 600; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px; }
+.stance-row { display: flex; gap: 12px; padding: 4px 0; font-size: 12px; border-bottom: 1px dashed #F0F0F0; }
+.stance-row:last-child { border-bottom: none; }
+.stance-row .key { color: var(--text-tertiary); min-width: 110px; font-family: monospace; }
+.stance-row .val { color: var(--text); flex: 1; word-break: break-all; }
+.stance-row .val.is-time { color: #B45309; font-weight: 600; }
+.stance-tone-badge {
+  display: inline-block;
+  font-size: 9px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  margin-left: 4px;
+  text-transform: uppercase;
+}
+.stance-tone-badge.auto { background: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; }
+.stance-tone-badge.user { background: #DBEAFE; color: #1E40AF; border: 1px solid #3B82F6; }
+
+/* v1.4 spec identity-aware-stance：Identity 段（防角色扮演） */
+.stance-identity {
+  background: linear-gradient(135deg, #FEF2F2 0%, #FECACA 100%) !important;
+  border: 2px solid #DC2626 !important;
+  border-radius: 6px;
+}
+.stance-identity .stance-section-title { color: #991B1B !important; }
+.stance-identity-text { font-size: 13px; color: #7F1D1D; line-height: 1.5; padding: 6px 0; font-weight: 500; }
+.stance-identity-warning { font-size: 11px; color: #DC2626; font-weight: 600; padding-top: 6px; border-top: 1px dashed #FCA5A5; }
+.stance-history-item {
+  background: #FFF;
+  border-left: 3px solid #F59E0B;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-family: monospace;
+}
+.stance-history-item .ts { color: var(--text-tertiary); font-size: 10px; }
+
 /* Checkpoints 行（B3） */
 .cp-row {
   display: flex; gap: 10px; align-items: center; padding: 7px 10px; margin-bottom: 4px;
@@ -601,6 +660,7 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
       <div class="tab" data-tab="entities">数据实体<span class="count" id="entity-count"></span></div>
       <div class="tab" data-tab="planning">规划树<span class="count" id="planning-count"></span></div>
       <div class="tab" data-tab="timeline">时间线<span class="count" id="timeline-count"></span></div>
+      <div class="tab" data-tab="stance">Stance<span class="count" id="stance-count"></span></div>
       <div class="tab" data-tab="execution-log">执行日志<span class="count" id="execution-log-count"></span></div>
       <div class="tab" data-tab="state-stack">状态栈<span class="count" id="state-stack-count"></span></div>
       <div class="tab" data-tab="checkpoints">检查点<span class="count" id="checkpoints-count"></span></div>
@@ -649,6 +709,10 @@ header .subtitle { font-size: 12px; color: var(--text-tertiary); }
       <div id="pt-info-panel"><div class="pt-info-empty">点击规划树中的锚点查看详情</div></div>
     </div>
     <div class="tab-content" id="tab-timeline" style="display:none"><div class="empty">等待事件...</div></div>
+    <div class="tab-content" id="tab-stance" style="display:none">
+      <div id="stance-now-banner" class="stance-now-banner"><div class="empty">等待 system_stance 实体...</div></div>
+      <div id="stance-content" class="stance-content"></div>
+    </div>
     <div class="tab-content" id="tab-execution-log" style="display:none">
       <div class="efsm-progress-info" id="execution-log-empty" style="display:none"></div>
       <div id="execution-log-list"></div>
@@ -988,6 +1052,10 @@ document.querySelectorAll('.tab').forEach(function(tab) {
     if (tab.dataset.tab === 'planning' && typeof ptFitToView === 'function' && !ptUserInteracted) {
       setTimeout(ptFitToView, 30);  // 等布局稳定
     }
+    // 切到 Stance 标签时强制重新渲染（可能是在 system_stance 更新前点击的）
+    if (tab.dataset.tab === 'stance' && typeof renderStance === 'function') {
+      renderStance();
+    }
   });
 });
 
@@ -1198,6 +1266,8 @@ function handleEFSMGraph(d) {
     if (existing >= 0) entityList[existing] = d.entity;
     else entityList.push(d.entity);
     renderEntities();
+    // v1.4 spec time-aware-stance：system_stance 实体更新时同步渲染 Stance Tab
+    if (d.entity.type === 'system_stance') renderStance();
   }
 
   if (d.kind === 'planning_step' && d.planningStep) {
@@ -1542,6 +1612,113 @@ function renderEntities() {
     html += '</div>';
   });
   el.innerHTML = html;
+}
+
+// v1.4 spec time-aware-stance：渲染 Stance Tab
+// 专门展示 system_stance 实体的当前内容（含 currentTime / environment / baseline 字段）
+var stanceHistory = []; // { ts, currentTimeHuman, tone, summary }
+function renderStance() {
+  var banner = document.getElementById('stance-now-banner');
+  var contentEl = document.getElementById('stance-content');
+  var stance = entityList.find(function(e) { return e.type === 'system_stance'; });
+  if (!stance) {
+    banner.innerHTML = '<div class="empty">等待 system_stance 实体...</div>';
+    contentEl.innerHTML = '';
+    document.getElementById('stance-count').textContent = '(0)';
+    return;
+  }
+  var c = stance.content;
+  if (typeof c === 'string') c = { text: c };
+
+  // 1) Top banner（高亮当前时间）
+  var bannerHtml = '<div class="stance-now-label">Current Time (system_stance)</div>';
+  if (c.currentTimeHuman) {
+    bannerHtml += '<div><span class="stance-now-time">' + escXml(c.currentTimeHuman) + '</span>';
+    if (c.timezone) bannerHtml += '<span class="stance-now-tz">' + escXml(c.timezone) + '</span>';
+    bannerHtml += '</div>';
+  }
+  if (c.currentTime) {
+    bannerHtml += '<div class="stance-now-meta">ISO: ' + escXml(c.currentTime) + '</div>';
+  }
+  // v1.4 spec time-aware-stance：时段 + tone banner
+  if (c.timeOfDay) {
+    var toneBadge = c.toneAutoInferred === true
+      ? '<span class="stance-tone-badge auto">auto</span>'
+      : '<span class="stance-tone-badge user">user-set</span>';
+    bannerHtml += '<div class="stance-now-meta">时段: <strong>' + escXml(c.timeOfDay) + '</strong>';
+    if (c.suggestedTone) {
+      bannerHtml += ' → 推荐 tone: <strong>' + escXml(c.suggestedTone) + '</strong> ' + toneBadge;
+    }
+    bannerHtml += '</div>';
+  }
+  banner.innerHTML = bannerHtml;
+
+  // 2) Time section
+  var timeHtml = '<div class="stance-section">';
+  timeHtml += '<div class="stance-section-title">⏰ Time</div>';
+  timeHtml += stanceRow('currentTimeHuman', c.currentTimeHuman, true);
+  timeHtml += stanceRow('currentTime (ISO)', c.currentTime, true);
+  timeHtml += stanceRow('timezone', c.timezone);
+  timeHtml += stanceRow('timeOfDay', c.timeOfDay);
+  timeHtml += stanceRow('suggestedTone', c.suggestedTone);
+  timeHtml += stanceRow('toneAutoInferred', c.toneAutoInferred);
+  timeHtml += '</div>';
+
+  // 2.5) v1.4 spec identity-aware-stance：Identity 单独成段（防角色扮演，红色边框高亮）
+  var identityHtml = '';
+  if (typeof c.identity === 'string' && c.identity.trim().length > 0) {
+    identityHtml = '<div class="stance-section stance-identity">';
+    identityHtml += '<div class="stance-section-title">⚠️ Identity (AI 助手身份)</div>';
+    identityHtml += '<div class="stance-identity-text">' + escXml(c.identity.trim()) + '</div>';
+    identityHtml += '<div class="stance-identity-warning">NEVER pretend to be a human or claim physical activities (drinking tea, eating, sleeping, etc.).</div>';
+    identityHtml += '</div>';
+  }
+
+  // 3) Environment section
+  var envHtml = '<div class="stance-section">';
+  envHtml += '<div class="stance-section-title">🌍 Environment</div>';
+  if (c.environment && typeof c.environment === 'object') {
+    Object.keys(c.environment).forEach(function(k) {
+      envHtml += stanceRow(k, c.environment[k]);
+    });
+  } else {
+    envHtml += '<div class="stance-row"><span class="key">(无)</span></div>';
+  }
+  envHtml += '</div>';
+
+  // 4) Baseline fields（自定义字段）
+  var baselineHtml = '<div class="stance-section">';
+  baselineHtml += '<div class="stance-section-title">⚙️ Baseline Stance</div>';
+  var skip = new Set([
+    'currentTime', 'currentTimeHuman', 'timezone', 'environment',
+    'timeOfDay', 'suggestedTone', 'toneAutoInferred',  // v1.4 spec time-aware-stance
+    'identity',  // v1.4 spec identity-aware-stance：已单独置顶
+  ]);
+  var hasBaseline = false;
+  Object.keys(c).forEach(function(k) {
+    if (skip.has(k)) return;
+    if (c[k] === undefined || c[k] === null) return;
+    baselineHtml += stanceRow(k, c[k]);
+    hasBaseline = true;
+  });
+  if (!hasBaseline) baselineHtml += '<div class="stance-row"><span class="key">(无 baseline 字段)</span></div>';
+  baselineHtml += '</div>';
+
+  contentEl.innerHTML = timeHtml + identityHtml + envHtml + baselineHtml;
+  document.getElementById('stance-count').textContent = '(1)';
+
+  // 5) 记录到 history（每个 entity_update 追加）
+  var ts = stance.updatedAt || Date.now();
+  stanceHistory.push({ ts: ts, currentTimeHuman: c.currentTimeHuman || '', tone: c.tone || '', summary: stance.summary || '' });
+  if (stanceHistory.length > 50) stanceHistory = stanceHistory.slice(-50);
+}
+
+function stanceRow(key, val, isTime) {
+  var display = val;
+  if (typeof val === 'object' && val !== null) display = JSON.stringify(val);
+  if (val === undefined || val === null || val === '') display = '(空)';
+  var valClass = 'val' + (isTime ? ' is-time' : '');
+  return '<div class="stance-row"><span class="key">' + escXml(key) + '</span><span class="' + valClass + '">' + escXml(String(display)) + '</span></div>';
 }
 
 function renderTimeline() {

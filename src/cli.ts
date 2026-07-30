@@ -25,6 +25,7 @@
 import { Agent } from './core/agent.js';
 import { WorkflowEngine } from './core/workflow-engine.js';
 import { SharonTUI } from './ui/tui.js';
+import { loadConfig } from './core/config/config-loader.js';
 
 /**
  * 应用主函数
@@ -48,9 +49,11 @@ import { SharonTUI } from './ui/tui.js';
  * - 以非零退出码终止进程，便于脚本检测错误
  */
 async function main(): Promise<void> {
+  // 加载项目级 config（spec eliminate-string-hardcoding Task 7）
+  const cfg = loadConfig();
   // 顶层编排者：WorkflowEngine（从启动即统筹整个工作流）
   const engine = new WorkflowEngine({
-    apiUrl: process.env.SHARON_API_URL || 'http://127.0.0.1:7080',
+    apiUrl: process.env.SHARON_API_URL || cfg.api.apiUrl,
     defaultModel: process.env.SHARON_MODEL || '',
     memoryDir: process.env.SHARON_MEMORY_DIR,
     memoryEnabled: process.env.SHARON_MEMORY_ENABLED !== 'false',

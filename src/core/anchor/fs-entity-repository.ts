@@ -258,9 +258,13 @@ export class FsEntityRepository implements EntityRepository {
       all.find((e) => e.type === 'system_stance') ??
       this.createEmptyEntity('system_stance', '');
     const user =
-      all.find((e) => e.type === 'user_input') ??
-      all.find((e) => e.type === 'user_profile') ??
-      this.createEmptyEntity('user_input', '');
+      all.find((e) => e.type === 'user_entity') ??
+      this.createEmptyEntity('user_entity', {
+        profile: {},
+        lastInput: '',
+        inputHistory: [],
+        currentIntent: '',
+      });
 
     const emptyWorkspace: WorkspaceSnapshot = {
       workspaceDir: '',
@@ -291,7 +295,7 @@ export class FsEntityRepository implements EntityRepository {
   }
 
   /** 创建空实体（占位用） */
-  private createEmptyEntity(type: DataEntityType, content: string): DataEntity {
+  private createEmptyEntity(type: DataEntityType, content: string | object = ''): DataEntity {
     return {
       id: `empty_${type}_${randomUUID().slice(0, 8)}`,
       type,

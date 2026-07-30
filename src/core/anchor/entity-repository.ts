@@ -56,6 +56,9 @@ export class EntityRepositoryImpl implements EntityRepository {
    * 内存实现：只捕获实体 + stance/user 实体，workspace 快照为空
    * （workspace 快照需要 FSEntityRepository + WorkspaceSyncModule 配合）
    *
+   * 理念 10：user 字段指向 user_entity 实体（独立持久化用户主体），
+   * 找不到时创建空 user_entity 占位，不再借用 user_input。
+   *
    * @returns SystemState 完整状态
    */
   captureState(): SystemState {
@@ -64,9 +67,13 @@ export class EntityRepositoryImpl implements EntityRepository {
       all.find((e) => e.type === 'system_stance') ??
       this.createEmptyEntity('system_stance', '');
     const user =
-      all.find((e) => e.type === 'user_input') ??
-      all.find((e) => e.type === 'user_profile') ??
-      this.createEmptyEntity('user_input', '');
+      all.find((e) => e.type === 'user_entity') ??
+      this.createEmptyEntity('user_entity', {
+        profile: {},
+        lastInput: '',
+        inputHistory: [],
+        currentIntent: '',
+      });
 
     const emptyWorkspace: WorkspaceSnapshot = {
       workspaceDir: '',
@@ -96,7 +103,7 @@ export class EntityRepositoryImpl implements EntityRepository {
   }
 
   /** 创建空实体（占位用） */
-  private createEmptyEntity(type: DataEntityType, content: string): DataEntity {
+  private createEmptyEntity(type: DataEntityType, content: string | object = ''): DataEntity {
     return {
       id: `empty_${type}_${randomUUID().slice(0, 8)}`,
       type,

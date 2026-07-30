@@ -21,7 +21,7 @@
  *   - 验证为关卡（理念 15：进入新状态时验证状态是否达到）
  *
  * 【执行路径内的检查点 ≠ 新锚点】
- *   anchorInnerLoop 内部有 receive→build→call→tools→emit→check 6 步
+ *   anchorInnerLoop 内部有 capture-input→build-and-call→execute-tools→emit-and-stance 共 4 步
  *   这些是路径内的步骤（肌肉的收缩），不产生新状态点
  *   只有路线锚点规划器（理念 12）才能新增锚点
  *
@@ -51,6 +51,7 @@
 /** 数据实体类型联合类型 */
 export type DataEntityType =
   | 'user_input'
+  | 'user_entity'
   | 'user_profile'
   | 'system_stance'
   | 'file'
@@ -64,7 +65,46 @@ export type DataEntityType =
   // v1.2 Phase 5 引入：工具自创相关
   | 'tool_registration_request'
   | 'tool_registered'
-  | 'tool_registration_rejected';
+  | 'tool_registration_rejected'
+  // 状态差异预测：0b 目标锚点持有的"预期下一步状态"实体
+  // 理念 10：自然语言任务成功 = user_entity 前后状态差异推进
+  // 0a 持有当前 user_entity + system_stance，0b 持有 expected_user_entity + expected_system_stance，
+  // 两者差异由 LLM 推断后作为 0b 的预期目标状态
+  | 'expected_user_entity'
+  | 'expected_system_stance';
+
+/**
+ * 用户实体的标准 content schema（理念 10）
+ * - profile：身份画像（name/email/preferences）
+ * - lastInput：本轮注入的最新用户输入文本
+ * - inputHistory：历史输入记录
+ * - currentIntent：当前轮次的意图（用于自然语言任务的状态差异判定）
+ * - pendingQuestion：尚未被回答的问题
+ * - resolvedAt：上次意图被推进的时间
+ */
+export interface UserEntityContent {
+  profile: {
+    name?: string;
+    email?: string;
+    preferences?: Record<string, unknown>;
+  };
+  lastInput: string;
+  inputHistory: Array<{ text: string; at: number; anchorId?: string }>;
+  currentIntent: string;
+  pendingQuestion?: string;
+  resolvedAt?: number;
+}
+
+/**
+ * 系统立场实体的标准 content schema（与 defaultStance 对齐）
+ * - tone: 语气（friendly / formal / playful / concise ...）
+ * - persona: 角色定位
+ * - 其他基线字段（Open-ended Record 允许扩展）
+ */
+export interface SystemStanceContent extends Record<string, unknown> {
+  tone: string;
+  persona?: string;
+}
 
 /** 数据实体来源信息 */
 export interface DataEntityProvenance {
@@ -100,6 +140,13 @@ export interface DataEntity {
   importance?: number;
   /** 标签（用于索引/查询，v1.2 新增） */
   tags?: string[];
+  /**
+   * 是否已过时（spec fix-user-input-cumulative）
+   *
+   * 标记实体已被取代（如新 user_input 写入时把旧 user_input 标 stale），
+   * 下游 entityToMessage/filterInputs 跳过 stale 实体。
+   */
+  stale?: boolean;
 }
 
 /** 实体仓库接口 */
@@ -216,6 +263,11 @@ export interface AnchorContext {
   preStanceOutput?: DataEntity;
   /** 该锚点对应的用户实体（理念 10：每个锚点拥有各自的用户实体） */
   userEntity: DataEntity;
+  /**
+   * 锚点进入前的 user_entity 快照（理念 10：用于状态差异验证）
+   * 在 workflow-engine createContext 工厂中从 lastSystemState.user 注入
+   */
+  previousUserEntity?: DataEntity;
   /** 该锚点对应的系统立场实体（理念 10：每个锚点拥有各自的系统实体） */
   systemStanceEntity: DataEntity;
   /** 已执行的轮次 */

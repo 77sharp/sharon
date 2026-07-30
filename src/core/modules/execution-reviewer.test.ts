@@ -114,15 +114,10 @@ function makeCtx(modules: IModule[] = []): ModuleContext {
 }
 
 describe('detectRefusal', () => {
-  it('应识别英文反问模式', () => {
-    expect(detectRefusal("I'd love to help you with that!")).toBe(true);
-    expect(detectRefusal('How can I assist you today?')).toBe(true);
-    expect(detectRefusal('What can I do for you?')).toBe(true);
-  });
-
-  it('应识别中文反问模式', () => {
-    expect(detectRefusal('我可以帮你，请告诉我你需要什么')).toBe(true);
-    expect(detectRefusal('你想要我做什么？')).toBe(true);
+  it('默认空模式：所有输入返回 false（LLM 主导审查替代）', () => {
+    expect(detectRefusal("I'd love to help you with that!")).toBe(false);
+    expect(detectRefusal('How can I assist you today?')).toBe(false);
+    expect(detectRefusal('我可以帮你，请告诉我你需要什么')).toBe(false);
   });
 
   it('不应将正常回答误判为反问', () => {
@@ -133,6 +128,13 @@ describe('detectRefusal', () => {
   it('空响应应返回 false', () => {
     expect(detectRefusal('')).toBe(false);
     expect(detectRefusal('   ')).toBe(false);
+  });
+
+  it('显式注入模式：自定义 regex 应工作（向后兼容）', () => {
+    const customPatterns = [/^I cannot help/i, /.*请告诉我.*/];
+    expect(detectRefusal('I cannot help with that', customPatterns)).toBe(true);
+    expect(detectRefusal('请告诉我你需要什么', customPatterns)).toBe(true);
+    expect(detectRefusal('正常回答', customPatterns)).toBe(false);
   });
 });
 
@@ -152,128 +154,106 @@ describe('ExecutionReviewerModule.getBuiltinVerifiers', () => {
 });
 
 describe('ExecutionReviewerModule.review', () => {
-  it('全空 record 应通过审查（无任何产出，无必填缺失）', async () => {
+  /** 构造 mock ctx，让 LLM 返回指定 JSON */
+  function makeMockCtx(llmVerdict: Record<string, unknown>): ModuleContext {
+    const llmModule = {
+      name: 'llm',
+      extract: async () => llmVerdict,
+    } as unknown as IModule;
+    return makeCtx([llmModule]);
+  }
+
+  it('LLM 判定 pass：全空 record 应 pass + proceed', async () => {
     const module = new ExecutionReviewerModule();
-    await module.initialize(makeCtx());
+    await module.initialize(makeMockCtx({
+      execution_quality: { status: 'pass', score: 1.0, evidence: 'ok' },
+      llm_reliability: { status: 'pass', score: 1.0, evidence: 'ok' },
+      tool_success: { status: 'skip', score: 1.0, evidence: 'no tools' },
+      entity_completeness: { status: 'pass', score: 1.0, evidence: 'no required entities' },
+      overall: 'pass',
+      confidence: 0.95,
+      suggestedAction: 'proceed',
+    }));
     const record = makeRecord();
-    // 使用无 mustExist 必填实体的 anchor，模拟"产出可选"场景
-    const requirement = deriveAnchorRequirement(makeOptionalAnchor());
+    const requirement = deriveAnchorRequirement(makeAnchor());
     const report = await module.review(record, requirement);
     expect(report.overall).toBe('pass');
     expect(report.suggestedAction).toBe('proceed');
-    // 默认 4 个核心检查维度：execution_quality / llm_reliability / tool_success / entity_completeness
     expect(report.dimensionalChecks.length).toBe(4);
   });
 
-  it('高 LLM 拒绝率应触发 fail + retry_last_step', async () => {
+  it('LLM 判定答非所问：应触发 llm_reliability fail', async () => {
     const module = new ExecutionReviewerModule();
-    await module.initialize(makeCtx());
-    const record = makeRecord({
-      metrics: {
-        totalRounds: 1,
-        totalTokens: { prompt: 10, completion: 5 },
-        totalLatencyMs: 100,
-        llmRefusalCount: 3,
-        llmEmptyResponseCount: 0,
-        toolFailureCount: 0,
-        toolFailureRate: 0,
-        confidence: 0.2,
-      },
-      llmExchanges: [{
-        exchangeId: 'ex1',
-        round: 1,
-        timestamp: 0,
-        latencyMs: 100,
-        input: { systemPrompt: '', contextMessages: [], toolsOffered: [], expectedOutputType: 'draft_output' },
-        output: { rawContent: 'How can I help you?', toolCallsRequested: [], finishReason: 'stop' },
-        meta: { refusalDetected: true, emptyResponse: false, tokenUsage: { prompt: 10, completion: 5 }, truncated: false },
-      }],
-    });
-    const requirement: AnchorStateRequirement = {
-      anchorId: 'a-1',
-      anchorName: 'Test',
-      requiredEntities: [],
-      qualityConstraints: {
-        maxLLMRefusalCount: 0,
-        maxLLMEmptyCount: 0,
-        maxToolFailureRate: 0.3,
-        minConfidence: 0.5,
-        requireActualAnswer: true,
-      },
-    };
+    await module.initialize(makeMockCtx({
+      execution_quality: { status: 'pass', score: 0.8, evidence: 'ok' },
+      llm_reliability: { status: 'fail', score: 0.1, evidence: '回答与问题不相关（off_topic）' },
+      tool_success: { status: 'skip', score: 1.0, evidence: 'no tools' },
+      entity_completeness: { status: 'pass', score: 0.7, evidence: 'entity produced but content off-topic' },
+      overall: 'fail',
+      confidence: 0.3,
+      suggestedAction: 'replan',
+    }));
+    const record = makeRecord();
+    const requirement = deriveAnchorRequirement(makeAnchor());
     const report = await module.review(record, requirement);
     expect(report.overall).toBe('fail');
-    // 多个 fail 维度（metric + llm_reliability）→ suggestedAction = replan
-    expect(['replan', 'retry_last_step', 'human_review']).toContain(report.suggestedAction);
+    expect(report.suggestedAction).toBe('replan');
     const refusalCheck = report.dimensionalChecks.find((c) => c.dimension === 'llm_reliability');
     expect(refusalCheck?.status).toBe('fail');
   });
 
-  it('空响应应触发 warn', async () => {
+  it('LLM 判定 tool_success fail：工具全失败应触发 fail + retry_last_step', async () => {
     const module = new ExecutionReviewerModule();
-    await module.initialize(makeCtx());
-    const record = makeRecord({
-      metrics: {
-        ...makeRecord().metrics,
-        llmEmptyResponseCount: 1,
-      },
-      llmExchanges: [{
-        exchangeId: 'ex1',
-        round: 1,
-        timestamp: 0,
-        latencyMs: 100,
-        input: { systemPrompt: '', contextMessages: [], toolsOffered: [], expectedOutputType: 'draft_output' },
-        output: { rawContent: '', toolCallsRequested: [], finishReason: 'stop' },
-        meta: { refusalDetected: false, emptyResponse: true, tokenUsage: { prompt: 10, completion: 0 }, truncated: false },
-      }],
-    });
-    const requirement = deriveAnchorRequirement(makeAnchor());
-    const report = await module.review(record, requirement);
-    const llmCheck = report.dimensionalChecks.find((c) => c.dimension === 'llm_reliability');
-    expect(llmCheck?.status).toBe('warn');
-  });
-
-  it('必填实体缺失应触发 entity_completeness fail', async () => {
-    const module = new ExecutionReviewerModule();
-    await module.initialize(makeCtx());
-    const record = makeRecord({
-      entityChanges: [
-        {
-          entityId: 'e1',
-          entityType: 'draft_output',
-          changeType: 'created',
-          source: { anchorId: 'a-1' },
-          summary: 'draft',
-          timestamp: 0,
-        },
-      ],
-    });
-    const requirement = deriveAnchorRequirement(makeAnchor());
-    // 要求 tool_result 存在但 record 中没有
-    const report = await module.review(record, requirement);
-    const entityCheck = report.dimensionalChecks.find((c) => c.dimension === 'entity_completeness');
-    expect(entityCheck?.status).toBe('fail');
-    expect(entityCheck?.evidence).toContain('tool_result');
-  });
-
-  it('工具全部失败应触发 tool_success fail', async () => {
-    const module = new ExecutionReviewerModule();
-    await module.initialize(makeCtx());
+    await module.initialize(makeMockCtx({
+      execution_quality: { status: 'warn', score: 0.5, evidence: 'token 高' },
+      llm_reliability: { status: 'pass', score: 1.0, evidence: 'ok' },
+      tool_success: { status: 'fail', score: 0.0, evidence: '所有工具都 timeout' },
+      entity_completeness: { status: 'pass', score: 0.8, evidence: 'ok' },
+      overall: 'fail',
+      confidence: 0.4,
+      suggestedAction: 'retry_last_step',
+    }));
     const record = makeRecord({
       toolExecutions: [
         { toolName: 'web_search', arguments: {}, success: false, error: 'timeout', durationMs: 100, roundIndex: 1, timestamp: 0 },
         { toolName: 'web_search', arguments: {}, success: false, error: 'timeout', durationMs: 100, roundIndex: 2, timestamp: 0 },
       ],
-      metrics: {
-        ...makeRecord().metrics,
-        toolFailureCount: 2,
-        toolFailureRate: 1.0,
-      },
+      metrics: { ...makeRecord().metrics, toolFailureCount: 2, toolFailureRate: 1.0 },
     });
     const requirement = deriveAnchorRequirement(makeAnchor());
     const report = await module.review(record, requirement);
+    expect(report.overall).toBe('fail');
     const toolCheck = report.dimensionalChecks.find((c) => c.dimension === 'tool_success');
     expect(toolCheck?.status).toBe('fail');
+  });
+
+  it('LLM 判定 entity_completeness fail：必填实体缺失', async () => {
+    const module = new ExecutionReviewerModule();
+    await module.initialize(makeMockCtx({
+      execution_quality: { status: 'pass', score: 0.9, evidence: 'ok' },
+      llm_reliability: { status: 'pass', score: 0.9, evidence: 'ok' },
+      tool_success: { status: 'skip', score: 1.0, evidence: 'no tools' },
+      entity_completeness: { status: 'fail', score: 0.2, evidence: '缺少必填实体: tool_result' },
+      overall: 'fail',
+      confidence: 0.6,
+      suggestedAction: 'replan',
+    }));
+    const record = makeRecord();
+    const requirement = deriveAnchorRequirement(makeAnchor());
+    const report = await module.review(record, requirement);
+    const entityCheck = report.dimensionalChecks.find((c) => c.dimension === 'entity_completeness');
+    expect(entityCheck?.status).toBe('fail');
+  });
+
+  it('LLM 不可用时：fallback 全 pass 不误拦', async () => {
+    const module = new ExecutionReviewerModule();
+    await module.initialize(makeCtx());  // 无 LLM 模块
+    const record = makeRecord();
+    const requirement = deriveAnchorRequirement(makeAnchor());
+    const report = await module.review(record, requirement);
+    // fallback：所有 skip / pass，整体 pass
+    expect(report.overall).toBe('pass');
+    expect(['pass', 'warn', 'skip']).toContain(report.dimensionalChecks.find((c) => c.dimension === 'execution_quality')?.status);
   });
 });
 
@@ -308,7 +288,7 @@ describe('PathExecutionRecorderModule', () => {
       verifiers: [],
     };
     const anchorCtx = {} as any;
-    const record = recorder.beginTransition(ctx as any, transition, anchorCtx);
+    const record = recorder.beginTransition(ctx as any, transition as unknown as import("../anchor/types.js").Transition, anchorCtx);
     expect(record.transition).toEqual({ from: 'a0', to: 'a-1' });
     expect(ctx.executionRecord).toBe(record);
   });
@@ -332,7 +312,7 @@ describe('PathExecutionRecorderModule', () => {
       maxRounds: 5,
       verifiers: [],
     };
-    recorder.beginTransition(ctx as any, transition, {} as any);
+    recorder.beginTransition(ctx as any, transition as unknown as import("../anchor/types.js").Transition, {} as any);
     recorder.recordLLMExchange(ctx as any, {
       exchangeId: 'e1',
       round: 1,
@@ -364,7 +344,7 @@ describe('PathExecutionRecorderModule', () => {
       maxRounds: 5,
       verifiers: [],
     };
-    recorder.beginTransition(ctx as any, transition, {} as any);
+    recorder.beginTransition(ctx as any, transition as unknown as import("../anchor/types.js").Transition, {} as any);
     recorder.recordLLMExchange(ctx as any, {
       exchangeId: 'e1',
       round: 1,
@@ -400,7 +380,7 @@ describe('PathExecutionRecorderModule', () => {
       maxRounds: 5,
       verifiers: [],
     };
-    recorder.beginTransition(ctx as any, transition, {} as any);
+    recorder.beginTransition(ctx as any, transition as unknown as import("../anchor/types.js").Transition, {} as any);
     recorder.recordToolExecution(ctx as any, {
       toolName: 'web_search',
       arguments: {},

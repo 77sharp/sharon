@@ -5,10 +5,10 @@
  * - 检查是否存在工具能直接从 start 转换到 goal
  * - 若不存在直接转换，标记需要中间锚点
  *
- * v1.2 改进（语义级工具能力建模）：
+ * v1.4 改进（纯结构化匹配）：
  * - 阶段 1：精确结构化匹配（基于 tool.produces / tool.consumes）
- * - 阶段 2：基于 name 模式 + description 文本匹配（启发式）
- * - 阶段 3：fallback 文本包含匹配（兼容旧行为）
+ * - 阶段 2：启发式参数推断（类型推断 + 名称/description 模式匹配）
+ * - 文本 fallback 已移除（所有工具必须在注册时显式声明 produces/consumes）
  *
  * 不依赖 AnchorPlanner，可独立使用。
  *
@@ -17,6 +17,7 @@
 
 import type { DataEntity } from './types.js';
 import type { ToolDescription, ToolRegistryLike, PlanningLLM } from './anchor-planner.js';
+import { computeStateDiff, type StateDiff } from './state-diff.js';
 
 /** 路线规划结果 */
 export interface RouteResult {
@@ -26,6 +27,35 @@ export interface RouteResult {
   needsIntermediate: boolean;
   /** 匹配到的工具列表（如果 direct=true） */
   matchedTools: ToolDescription[];
+}
+
+/**
+ * StateDiff 维度的路线规划结果（理念 9 治本）
+ *
+ * 把 start→goal 的工具匹配拆为 3 维独立分析：
+ * - modifications: 实体从 before 变到 after 各需要什么工具
+ * - additions: 新增实体由什么工具 produce
+ * - removals: 不再需要的实体由什么工具 clean
+ *
+ * 综合判定：
+ * - 当 modifications + additions + removals 全部有工具覆盖 → direct=true
+ * - 缺少任一维度工具 → needsIntermediate=true
+ */
+export interface StateDiffRouteResult extends RouteResult {
+  /** 完整的 StateDiff（additions / removals / modifications / unchanged） */
+  stateDiff: StateDiff;
+  /** 每个 modification 维度匹配的工具（key: `${beforeId}->${afterId}`） */
+  modificationTools: Record<string, ToolDescription[]>;
+  /** 每个 addition 维度匹配的工具（key: entity.id） */
+  additionTools: Record<string, ToolDescription[]>;
+  /** 每个 removal 维度匹配的工具（key: entity.id） */
+  removalTools: Record<string, ToolDescription[]>;
+  /** 哪些维度的变化没有工具覆盖 */
+  uncovered: {
+    modifications: DataEntity[];
+    additions: DataEntity[];
+    removals: DataEntity[];
+  };
 }
 
 /**
@@ -91,58 +121,22 @@ export class RoutePlanner {
    * @param tools - 可用工具列表（若不传则使用构造函数传入的工具注册表）
    * @returns 路线规划结果
    */
-  async planRouteWithLLM(
-    startEntities: DataEntity[],
-    goalEntities: DataEntity[],
-    tools?: ToolDescription[],
-  ): Promise<RouteResult> {
-    // 阶段 1+2：结构化 + 文本匹配（同步）
-    const syncResult = this.planRoute(startEntities, goalEntities, tools);
-    if (syncResult.direct && syncResult.matchedTools.length > 0) {
-      return syncResult;
-    }
-
-    // 阶段 3：LLM 语义匹配
-    if (this.llm && startEntities.length > 0 && goalEntities.length > 0) {
-      const toolList = tools ?? this.toolRegistry.getAll();
-      const realTools = toolList.filter((t) => t.kind !== 'intrinsic');
-      if (realTools.length > 0) {
-        try {
-          const llmMatched = await this.llm.matchToolsSemantic({
-            start: startEntities[0],
-            goal: goalEntities[0],
-            tools: realTools,
-          });
-          if (llmMatched.length > 0) {
-            const matched = realTools.filter((t) => llmMatched.includes(t.name));
-            if (matched.length > 0) {
-              return { direct: true, needsIntermediate: false, matchedTools: matched };
-            }
-          }
-        } catch {
-          // LLM 匹配失败时回退到同步结果
-        }
-      }
-    }
-
-    return syncResult;
-  }
+  // spec structured-tool-matching：planRouteWithLLM 已删除
+  // 工具匹配走纯结构化（tool.consumes ⊇ startTypes && tool.produces ⊇ goalTypes）
+  // 不需要 LLM 介入工具匹配，LLM 仅在"中间步骤规划"层（AnchorPlanner.suggestIntermediateEntities）介入
 
   /**
    * 查找能从 startEntities 转换到 goalEntities 的真实工具（排除内禀能力）
    *
-   * v1.2 三阶段匹配（语义级工具能力建模）：
-   *   阶段 1（精确结构化）：tool.consumes 覆盖所有 startTypes && tool.produces 覆盖所有 goalTypes
-   *   阶段 2（文本匹配）：fallback 到现有 entity labels 文本匹配
-   *
-   * 精确结构化匹配的精确度依赖于 produces/consumes 声明的准确性。
-   * `ToolRegistrarModule.inferProduces/inferConsumes` 提供启发式推断
-   * （从 name 模式 + parameters schema + description 推断）。
+   * v1.2 扩展 → spec structured-tool-matching：纯结构化匹配
+   *   精确结构化：tool.consumes 覆盖所有 startTypes && tool.produces 覆盖所有 goalTypes
+   *   不再有文本 fallback——所有工具必须在注册时显式声明 produces/consumes
+   *   失败时返回空数组，让 planRecursive 决定是否调 LLM 建议中间实体
    *
    * @param startEntities - 起始实体列表
    * @param goalEntities - 目标实体列表
    * @param tools - 待匹配的工具列表
-   * @returns 匹配的工具列表
+   * @returns 匹配的工具列表（纯结构化匹配，无文本 fallback）
    */
   private findMatchingTools(
     startEntities: DataEntity[],
@@ -151,32 +145,14 @@ export class RoutePlanner {
   ): ToolDescription[] {
     const realTools = tools.filter((t) => t.kind !== 'intrinsic');
 
-    // 阶段 1：精确结构化匹配（基于 produces/consumes）
+    // 唯一阶段：纯结构化匹配（基于 produces/consumes）
     const startTypes = new Set(startEntities.map((e) => e.type));
     const goalTypes = new Set(goalEntities.map((e) => e.type));
-    const structuralMatches = realTools.filter((tool) => {
+    return realTools.filter((tool) => {
       if (!tool.produces && !tool.consumes) return false;
       if (tool.consumes && !this.coversAll(tool.consumes, startTypes)) return false;
       if (tool.produces && !this.coversAll(tool.produces, goalTypes)) return false;
       return true;
-    });
-
-    if (structuralMatches.length > 0) {
-      return structuralMatches;
-    }
-
-    // 阶段 2：fallback 文本匹配（兼容旧行为）
-    return realTools.filter((tool) => {
-      const text = `${tool.name} ${tool.description}`.toLowerCase();
-      const matchesAnyStart = startEntities.some((start) => {
-        const labels = this.entityLabels(start);
-        return this.matchesLabels(labels, text);
-      });
-      const matchesAnyGoal = goalEntities.some((goal) => {
-        const labels = this.entityLabels(goal);
-        return this.matchesLabels(labels, text);
-      });
-      return matchesAnyStart && matchesAnyGoal;
     });
   }
 
@@ -193,71 +169,6 @@ export class RoutePlanner {
       if (!declared.has(r.toLowerCase())) return false;
     }
     return true;
-  }
-
-  /**
-   * 判断工具文本是否匹配实体的标签集合
-   * 有强标签（summary 关键词）时只使用强标签；否则回退到弱标签（type）
-   *
-   * @param labels - 实体标签（强/弱）
-   * @param text - 工具名称+描述的文本（小写）
-   * @returns 是否匹配
-   */
-  private matchesLabels(
-    labels: { strong: string[]; weak: string[] },
-    text: string,
-  ): boolean {
-    const strong = labels.strong.filter(Boolean).map((l) => l.toLowerCase());
-    if (strong.length > 0) {
-      return strong.some((label) => text.includes(label));
-    }
-    const weak = labels.weak.filter(Boolean).map((l) => l.toLowerCase());
-    return weak.some((label) => text.includes(label));
-  }
-
-  /**
-   * 停用词集合 — 这些词不应作为强标签，因为它们在工具描述中普遍出现，
-   * 会导致几乎所有工具都匹配（误判直达）。
-   */
-  private static readonly STOP_WORDS = new Set([
-    'a', 'an', 'the', 'for', 'from', 'with', 'to', 'in', 'of', 'and', 'or',
-    'is', 'are', 'be', 'as', 'at', 'by', 'on', 'it', 'this', 'that',
-    'into', 'about', 'which', 'what', 'who', 'how', 'when', 'where',
-  ]);
-
-  /**
-   * 获取用于匹配工具文本的实体标签（强/弱两组）
-   *
-   * 弱标签始终包含实体 type；强标签从 summary 中提取核心词，
-   * 但 user_input 类型例外——只保留类型标签，避免用户具体内容干扰匹配。
-   * 停用词和过短词（<3 字符）会被过滤，避免误匹配。
-   *
-   * @param entity - 数据实体
-   * @returns 强弱标签集合
-   */
-  private entityLabels(entity: DataEntity): { strong: string[]; weak: string[] } {
-    const strong: string[] = [];
-    const weak: string[] = [entity.type];
-
-    if (entity.summary) {
-      if (entity.type === 'user_input') {
-        // 用户输入的具体内容不应作为工具匹配依据，只保留类型标签
-        strong.push('user_input');
-      } else {
-        // 提取摘要中的核心词作为强标签，过滤停用词和过短词
-        const normalized = entity.summary
-          .toLowerCase()
-          .replace(/[^a-z0-9_]+/g, ' ')
-          .trim();
-        for (const word of normalized.split(/\s+/).filter(Boolean)) {
-          if (word.length >= 3 && !RoutePlanner.STOP_WORDS.has(word)) {
-            strong.push(word);
-          }
-        }
-      }
-    }
-
-    return { strong, weak };
   }
 
   /**
@@ -336,6 +247,162 @@ export class RoutePlanner {
     }
 
     return { stop: false, reason: '' };
+  }
+
+  /**
+   * 基于 StateDiff 的多维度路线规划（理念 9 治本：拆分 3 维差异独立匹配工具）
+   *
+   * 与 planRoute 的关键区别：
+   * - planRoute：把 start/goal 各取 [0] 个实体对做匹配 → 丢失多实体信息
+   * - planRouteWithStateDiff：用 computeStateDiff 拆分 4 维（additions / removals / modifications / unchanged），
+   *   对每维分别匹配工具，返回综合结果
+   *
+   * 综合判定：
+   * - 所有 modifications / additions / removals 都有工具覆盖 → direct=true
+   * - 缺少任一维度工具 → needsIntermediate=true（需要中间锚点或人工干预）
+   *
+   * @param startEntities 0a 起始锚点的实体列表
+   * @param goalEntities 0b 目标锚点的实体列表
+   * @param tools 可用工具列表（若不传则使用构造时传入的工具注册表）
+   * @returns StateDiffRouteResult
+   */
+  planRouteWithStateDiff(
+    startEntities: DataEntity[],
+    goalEntities: DataEntity[],
+    tools?: ToolDescription[],
+  ): StateDiffRouteResult {
+    const toolList = tools ?? this.toolRegistry.getAll();
+    const realTools = toolList.filter((t) => t.kind !== 'intrinsic');
+
+    // 步骤 1：拆分 3 维差异
+    const diff = computeStateDiff(startEntities, goalEntities);
+
+    // 步骤 2：对每个 modification 找能把 before 转成 after 的工具
+    const modificationTools: Record<string, ToolDescription[]> = {};
+    for (const m of diff.modifications) {
+      const key = `${m.before.id}->${m.after.id}`;
+      // 如果 before.type === after.type（content-only 变化），只要求 produce 匹配
+      // 如果类型变化，findMatchingTools 的 startTypes/goalTypes 区分匹配
+      if (m.before.type === m.after.type) {
+        modificationTools[key] = this.findMatchingToolsForAddition(m.after, realTools);
+      } else {
+        // 类型变化：把 before/after 当作 1 对实体传给 findMatchingTools
+        modificationTools[key] = this.findMatchingTools([m.before], [m.after], realTools);
+      }
+    }
+
+    // 步骤 3：对每个 addition 找能 produce 这个 entity type 的工具
+    const additionTools: Record<string, ToolDescription[]> = {};
+    for (const added of diff.additions) {
+      additionTools[added.id] = this.findMatchingToolsForAddition(added, realTools);
+    }
+
+    // 步骤 4：对每个 removal 找能 consume/clean 的工具（可选，多数情况可忽略）
+    const removalTools: Record<string, ToolDescription[]> = {};
+    for (const removed of diff.removals) {
+      removalTools[removed.id] = this.findMatchingToolsForRemoval(removed, realTools);
+    }
+
+    // 步骤 5：统计未覆盖的维度
+    const uncoveredModifications = diff.modifications
+      .filter((m) => modificationTools[`${m.before.id}->${m.after.id}`].length === 0)
+      .map((m) => m.after);
+    const uncoveredAdditions = diff.additions.filter(
+      (added) => additionTools[added.id].length === 0,
+    );
+    const uncoveredRemovals = diff.removals.filter(
+      (removed) => removalTools[removed.id].length === 0,
+    );
+
+    const allCovered =
+      uncoveredModifications.length === 0 &&
+      uncoveredAdditions.length === 0 &&
+      uncoveredRemovals.length === 0;
+
+    // 步骤 6：合并所有匹配工具（去重）
+    const allMatched = new Map<string, ToolDescription>();
+    for (const list of [
+      ...Object.values(modificationTools),
+      ...Object.values(additionTools),
+      ...Object.values(removalTools),
+    ]) {
+      for (const tool of list) {
+        if (!allMatched.has(tool.name)) {
+          allMatched.set(tool.name, tool);
+        }
+      }
+    }
+    const matchedTools = [...allMatched.values()];
+
+    return {
+      direct: allCovered,
+      needsIntermediate: !allCovered,
+      matchedTools,
+      stateDiff: diff,
+      modificationTools,
+      additionTools,
+      removalTools,
+      uncovered: {
+        modifications: uncoveredModifications,
+        additions: uncoveredAdditions,
+        removals: uncoveredRemovals,
+      },
+    };
+  }
+
+  /**
+   * 为 addition 找能 produce 这个 entity type 的工具
+   *
+   * 判定逻辑：
+   * - 精确结构化匹配：工具 produces 包含 added.type
+   * - 启发式匹配（type 推断 + 名称/description 模式）
+   *
+   * 注：纯文本 fallback 已移除（v1.4 起所有工具必须显式声明 produces/consumes）
+   */
+  private findMatchingToolsForAddition(
+    added: DataEntity,
+    tools: ToolDescription[],
+  ): ToolDescription[] {
+    return tools.filter((tool) => {
+      // 精确结构化匹配
+      if (tool.produces) {
+        const produces = tool.produces.map((t) => t.toLowerCase());
+        if (produces.includes(added.type.toLowerCase())) return true;
+      }
+      // 启发式：name 模式 + description 摘要
+      const text = `${tool.name} ${tool.description}`.toLowerCase();
+      if (text.includes(added.type.toLowerCase())) return true;
+      // summary 关键词匹配（限长 30 字符避免误匹配）
+      if (added.summary && text.includes(added.summary.toLowerCase().slice(0, 30))) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * 为 removal 找能 consume/clean 的工具
+   *
+   * 判定逻辑：
+   * - 精确结构化匹配：工具 consumes 包含 removed.type
+   * - 启发式匹配（type 推断 + 名称/description 模式）
+   *
+   * 多数情况 removals 不需要工具覆盖（实体自动过期或归档），所以返回空数组也是合法结果。
+   */
+  private findMatchingToolsForRemoval(
+    removed: DataEntity,
+    tools: ToolDescription[],
+  ): ToolDescription[] {
+    return tools.filter((tool) => {
+      if (tool.consumes) {
+        const consumes = tool.consumes.map((t) => t.toLowerCase());
+        if (consumes.includes(removed.type.toLowerCase())) return true;
+      }
+      // 启发式：name 模式 + description 摘要
+      const text = `${tool.name} ${tool.description}`.toLowerCase();
+      if (text.includes(removed.type.toLowerCase())) return true;
+      return false;
+    });
   }
 }
 

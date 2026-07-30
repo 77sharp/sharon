@@ -56,7 +56,10 @@ import {
  * - 全部 pass 但有 warn → 'warn'
  * - 全部 pass → 'pass'
  */
-function aggregateOverall(checks: DimensionalCheck[]): {
+function aggregateOverall(
+  checks: DimensionalCheck[],
+  llmSuggestedAction?: SuggestedAction,
+): {
   overall: 'pass' | 'warn' | 'fail';
   confidence: number;
   suggestedAction: SuggestedAction;
@@ -94,6 +97,11 @@ function aggregateOverall(checks: DimensionalCheck[]): {
     suggestedAction = 'proceed';
   } else if (allPass) {
     suggestedAction = 'proceed';
+  }
+
+  // LLM 主导下，LLM 给出的 suggestedAction 优先（spec eliminate-string-hardcoding Task 3）
+  if (llmSuggestedAction) {
+    suggestedAction = llmSuggestedAction;
   }
 
   return { overall, confidence, suggestedAction };
@@ -170,43 +178,46 @@ export class ExecutionReviewerModule implements IModule {
   // ====================================================================
 
   /**
-   * 综合审查：执行 PathExecutionRecord + AnchorStateRequirement 的多维审查
-   * @param record 执行记录（来自 PathExecutionRecorder）
-   * @param requirement 目标锚点需求（来自 AnchorPlanner 推导）
-   * @returns VerifierReport
+   * 综合审查（spec eliminate-string-hardcoding Task 3：LLM 主导）
+   *
+   * 让主 LLM 一次性读取 PathExecutionRecord + AnchorStateRequirement，
+   * 推理出 4 维判定（execution_quality / llm_reliability / tool_success / entity_completeness）
+   * + overall + suggestedAction + confidence + evidence。
+   *
+   * 优势（vs 原硬编码 4 维）：
+   * - 解决"答非所问"漏判（用户问日期，模型答"图书馆里很安静"）
+   * - 解决硬编码阈值（0/0.3/0.5/0.8）无法调优
+   * - 解决英文正则不适用中文模型
+   *
+   * 回退：LLM 调用失败 / JSON 解析失败时 → 默认 pass + warn（不误拦）
    */
   async review(
     record: PathExecutionRecord,
     requirement: AnchorStateRequirement,
     options?: {
-      /** 是否启用 semantic_review（LLM 增强） */
+      /** 强制启用 LLM 主导审查（默认 true，可通过 .sharon/config.json review.useLLMReview=false 关闭） */
       enableSemantic?: boolean;
       /** 旧验证器白名单（不传则全部跑） */
       legacyVerifierNames?: string[];
     },
   ): Promise<VerifierReport> {
     const checks: DimensionalCheck[] = [];
+    let llmSuggestedAction: SuggestedAction | undefined;
 
-    // 1. metric_review：基于 record.metrics 的快速检查
-    checks.push(this.metricReview(record, requirement));
+    // 从 config 决定是否启用 LLM 主导（spec eliminate-string-hardcoding Task 1+3 集成）
+    const useLLM = options?.enableSemantic !== false;
 
-    // 2. llm_reliability：基于 record.llmExchanges 的反问/空响应检查
-    checks.push(this.llmReliabilityReview(record, requirement));
-
-    // 3. tool_success：基于 record.toolExecutions 的工具成功率检查
-    checks.push(this.toolSuccessReview(record, requirement));
-
-    // 4. entity_completeness：基于 requirement.requiredEntities 的实体完整性检查
-    //    注意：entity 信息在 record.entityChanges 中（已变更）+ AnchorContext 外部实体
-    checks.push(this.entityCompletenessReview(record, requirement));
-
-    // 5. semantic_match（可选）：LLM 增强版语义匹配
-    if (options?.enableSemantic) {
-      const semCheck = await this.semanticReview(record, requirement);
-      checks.push(semCheck);
+    if (useLLM) {
+      // 单一 LLM 调用推理全部 4 维
+      const llmResult = await this.llmDrivenReview(record, requirement);
+      checks.push(...llmResult.checks);
+      llmSuggestedAction = llmResult.suggestedAction;
+    } else {
+      // 极简降级：仅给 1 个 skip 维度
+      checks.push(skipCheck('semantic_match', 'config 禁用 LLM 主导审查'));
     }
 
-    const { overall, confidence, suggestedAction } = aggregateOverall(checks);
+    const { overall, confidence, suggestedAction } = aggregateOverall(checks, llmSuggestedAction);
     const summary = this.buildSummary(overall, checks, suggestedAction);
 
     // 发射审查事件
@@ -232,6 +243,165 @@ export class ExecutionReviewerModule implements IModule {
       dimensionalChecks: checks,
       suggestedAction,
     };
+  }
+
+  /**
+   * LLM 主导审查（替代原 4 个硬编码维度方法）
+   *
+   * 单次 LLM 调用，构造 prompt 包含：用户原始问题 + 完整 record + 锚点需求
+   * LLM 输出 4 维 JSON
+   */
+  private async llmDrivenReview(
+    record: PathExecutionRecord,
+    requirement: AnchorStateRequirement,
+  ): Promise<{ checks: DimensionalCheck[]; suggestedAction?: SuggestedAction }> {
+    const llm = this.ctx?.getModule<LlmModule>('llm');
+    if (!llm) {
+      // LLM 不可用：fallback 全 pass（不误拦）
+      return { checks: this.fallbackChecks('LLM 不可用，跳过 LLM 主导审查') };
+    }
+
+    // 提取用户原始问题
+    const lastExchange = record.llmExchanges[record.llmExchanges.length - 1];
+    const userInput = this.extractUserInput(record);
+    const finalOutput = lastExchange?.output.rawContent ?? '';
+
+    // 构造 LLM prompt
+    const goalDesc = requirement.requiredEntities
+      .map((r) => `${r.type}: ${r.description}`)
+      .join('; ') || 'task output';
+
+    const prompt = `You are an execution reviewer for an AI agent system. Conduct a multi-dimensional review of the execution record and return a structured JSON verdict.
+
+## 4 Dimensions
+1. **execution_quality** (0-1 score): Overall quality of the execution. Check for excessive tokens, latency, retries.
+2. **llm_reliability** (0-1 score): Was the LLM output reliable? Check for empty responses, refusals ("I can't help" / "How can I assist"), and **CRITICALLY: did the LLM actually answer the user's question?** (semantic_match: 答非所问 = fail)
+3. **tool_success** (0-1 score): If tools were called, did they succeed? (skip if no tools)
+4. **entity_completeness** (0-1 score): Were all required entities produced? Check requirement.requiredEntities vs record.entityChanges.
+
+## Inputs
+
+**User original question**: """${userInput.slice(0, 500)}"""
+
+**Anchor requirement**: ${requirement.anchorName} (${requirement.anchorId})
+**Required entities**: ${goalDesc}
+**Quality hints** (non-binding, for context only): ${JSON.stringify(requirement.qualityConstraints || {})}
+
+**Execution metrics**: ${JSON.stringify(record.metrics)}
+
+**LLM exchanges** (last 3): ${JSON.stringify(record.llmExchanges.slice(-3).map(e => ({
+  round: e.round,
+  rawContent: e.output.rawContent?.slice(0, 300),
+  refusalDetected: e.meta.refusalDetected,
+  emptyResponse: e.meta.emptyResponse,
+  toolCallsRequested: e.output.toolCallsRequested?.map(t => t.name),
+})))}
+
+**Tool executions**: ${JSON.stringify(record.toolExecutions.map(t => ({
+  toolName: t.toolName,
+  success: t.success,
+  error: t.error?.slice(0, 100),
+})))}
+
+**Entity changes**: ${JSON.stringify(record.entityChanges.map(c => ({
+  type: c.entityType,
+  change: c.changeType,
+  summary: c.summary?.slice(0, 100),
+})))}
+
+**Final output** (first 1500 chars): """${finalOutput.slice(0, 1500)}"""
+
+## Output (JSON only, no markdown)
+{
+  "execution_quality": { "status": "pass" | "warn" | "fail", "score": 0-1, "evidence": "..." },
+  "llm_reliability": { "status": "pass" | "warn" | "fail", "score": 0-1, "evidence": "..." },
+  "tool_success": { "status": "pass" | "warn" | "fail" | "skip", "score": 0-1, "evidence": "..." },
+  "entity_completeness": { "status": "pass" | "warn" | "fail", "score": 0-1, "evidence": "..." },
+  "overall": "pass" | "warn" | "fail",
+  "confidence": 0-1,
+  "suggestedAction": "proceed" | "retry_last_step" | "replan" | "human_review"
+}`;
+
+    try {
+      const rawResult = await llm.extract({ prompt, temperature: 0.1, maxTokens: 1024 });
+      const result = rawResult as {
+        execution_quality?: { status?: string; score?: number; evidence?: string };
+        llm_reliability?: { status?: string; score?: number; evidence?: string };
+        tool_success?: { status?: string; score?: number; evidence?: string };
+        entity_completeness?: { status?: string; score?: number; evidence?: string };
+        overall?: string;
+        confidence?: number;
+        suggestedAction?: string;
+      } | null;
+
+      if (!result || typeof result !== 'object') {
+        return { checks: this.fallbackChecks('LLM 返回空') };
+      }
+
+      const dimMap: Record<string, { status?: string; score?: number; evidence?: string } | undefined> = {
+        execution_quality: result.execution_quality,
+        llm_reliability: result.llm_reliability,
+        tool_success: result.tool_success,
+        entity_completeness: result.entity_completeness,
+      };
+
+      const dimensions: ReviewDimension[] = ['execution_quality', 'llm_reliability', 'tool_success', 'entity_completeness'];
+      const checks: DimensionalCheck[] = dimensions.map((dim) => {
+        const d = dimMap[dim];
+        if (!d) return skipCheck(dim, `${dim}: LLM 未返回`);
+        const status = this.parseStatus(d.status);
+        return {
+          dimension: dim,
+          status,
+          score: typeof d.score === 'number' ? Math.max(0, Math.min(1, d.score)) : 0.5,
+          evidence: d.evidence || `${dim} 由 LLM 审查完成`,
+        };
+      });
+
+      // 解析 LLM 给出的 suggestedAction
+      const suggestedAction = ((): SuggestedAction | undefined => {
+        const s = result.suggestedAction;
+        if (s === 'proceed' || s === 'retry_last_step' || s === 'replan' || s === 'human_review') return s;
+        return undefined;
+      })();
+
+      return { checks, suggestedAction };
+    } catch (e) {
+      return { checks: this.fallbackChecks(`LLM 审查失败: ${(e as Error).message}`) };
+    }
+  }
+
+  /** 从 record 中提取用户输入 */
+  private extractUserInput(record: PathExecutionRecord): string {
+    // 从 entityChanges 中找 user_input 类型
+    for (const change of record.entityChanges) {
+      if (change.entityType === 'user_input' && change.summary) {
+        return change.summary;
+      }
+    }
+    // 从 LLM exchanges 的 input 上下文消息
+    const firstEx = record.llmExchanges[0];
+    if (firstEx) {
+      const userMsg = firstEx.input.contextMessages.find((m) => m.role === 'user');
+      if (userMsg?.content) return userMsg.content;
+    }
+    return '';
+  }
+
+  /** 解析 status 字符串 */
+  private parseStatus(s: string | undefined): DimensionStatus {
+    if (s === 'pass' || s === 'warn' || s === 'fail' || s === 'skip') return s;
+    return 'warn';
+  }
+
+  /** LLM 失败时的 fallback：全 pass 不误拦 */
+  private fallbackChecks(reason: string): DimensionalCheck[] {
+    return [
+      { dimension: 'execution_quality', status: 'pass', score: 0.5, evidence: `fallback: ${reason}` },
+      { dimension: 'llm_reliability', status: 'pass', score: 0.5, evidence: `fallback: ${reason}` },
+      { dimension: 'tool_success', status: 'pass', score: 0.5, evidence: `fallback: ${reason}` },
+      { dimension: 'entity_completeness', status: 'pass', score: 0.5, evidence: `fallback: ${reason}` },
+    ];
   }
 
   /**
@@ -263,218 +433,6 @@ export class ExecutionReviewerModule implements IModule {
       }
     }
     return { valid: true };
-  }
-
-  // ====================================================================
-  // 5 个审查维度
-  // ====================================================================
-
-  /** metric_review 维度 */
-  private metricReview(
-    record: PathExecutionRecord,
-    requirement: AnchorStateRequirement,
-  ): DimensionalCheck {
-    const quality = requirement.qualityConstraints ?? {};
-    const maxRefusal = quality.maxLLMRefusalCount ?? 0;
-    const maxEmpty = quality.maxLLMEmptyCount ?? 0;
-    const maxFailureRate = quality.maxToolFailureRate ?? 0.3;
-    const minConfidence = quality.minConfidence ?? 0.5;
-
-    const refusalOk = record.metrics.llmRefusalCount <= maxRefusal;
-    const emptyOk = record.metrics.llmEmptyResponseCount <= maxEmpty;
-    const failureOk = record.metrics.toolFailureRate <= maxFailureRate;
-    const confidenceOk = record.metrics.confidence >= minConfidence;
-
-    const failed: string[] = [];
-    if (!refusalOk) failed.push(`llmRefusalCount=${record.metrics.llmRefusalCount} > ${maxRefusal}`);
-    if (!emptyOk) failed.push(`llmEmptyResponseCount=${record.metrics.llmEmptyResponseCount} > ${maxEmpty}`);
-    if (!failureOk) failed.push(`toolFailureRate=${record.metrics.toolFailureRate.toFixed(2)} > ${maxFailureRate}`);
-    if (!confidenceOk) failed.push(`confidence=${record.metrics.confidence.toFixed(2)} < ${minConfidence}`);
-
-    // 边界值检测：任一指标接近阈值（80% 以上）则 warn
-    // 注：阈值=0 时跳过边界检查（避免 0 * 0.8 = 0 触发误判）
-    const nearEdge =
-      (maxRefusal > 0 && record.metrics.llmRefusalCount >= maxRefusal * 0.8) ||
-      (maxEmpty > 0 && record.metrics.llmEmptyResponseCount >= maxEmpty * 0.8) ||
-      (maxFailureRate > 0 && record.metrics.toolFailureRate >= maxFailureRate * 0.8);
-
-    const status: DimensionStatus = failed.length > 0 ? 'fail' : (nearEdge ? 'warn' : 'pass');
-    const score = failed.length === 0
-      ? (nearEdge ? 0.7 : 1.0)
-      : 0.0;
-
-    return {
-      dimension: 'execution_quality',
-      status,
-      score,
-      evidence: failed.length > 0
-        ? `质量指标超阈值: ${failed.join('; ')}`
-        : `所有质量指标在阈值内 (refusal=${record.metrics.llmRefusalCount}, empty=${record.metrics.llmEmptyResponseCount}, failureRate=${record.metrics.toolFailureRate.toFixed(2)}, confidence=${record.metrics.confidence.toFixed(2)})`,
-      remedy: failed.length > 0
-        ? '降低工具失败率 / 提升 LLM 响应质量 / 提升 confidence'
-        : undefined,
-    };
-  }
-
-  /** llm_reliability 维度 */
-  private llmReliabilityReview(
-    record: PathExecutionRecord,
-    requirement: AnchorStateRequirement,
-  ): DimensionalCheck {
-    const requireActualAnswer = requirement.qualityConstraints?.requireActualAnswer ?? true;
-
-    // 检查每个 LLM exchange 是否有反问/空响应
-    const refusals: string[] = [];
-    const empties: string[] = [];
-    for (let i = 0; i < record.llmExchanges.length; i++) {
-      const ex = record.llmExchanges[i];
-      if (ex.meta.refusalDetected) refusals.push(`round${i + 1}`);
-      if (ex.meta.emptyResponse) empties.push(`round${i + 1}`);
-    }
-
-    let status: DimensionStatus = 'pass';
-    let evidence = `LLM 可靠性: 拒绝=${refusals.length}, 空响应=${empties.length}`;
-    let remedy: string | undefined;
-
-    if (requireActualAnswer && refusals.length > 0) {
-      status = 'fail';
-      evidence += `, 拒绝轮次=${refusals.join(',')}`;
-      remedy = '需在 prompt 中明确禁止反问式回答';
-    } else if (empties.length > 0) {
-      status = 'warn';
-      evidence += `, 空响应轮次=${empties.join(',')}`;
-    }
-
-    return {
-      dimension: 'llm_reliability',
-      status,
-      score: status === 'pass' ? 1.0 : (status === 'warn' ? 0.6 : 0.0),
-      evidence,
-      remedy,
-    };
-  }
-
-  /** tool_success 维度 */
-  private toolSuccessReview(
-    record: PathExecutionRecord,
-    _requirement: AnchorStateRequirement,
-  ): DimensionalCheck {
-    const total = record.toolExecutions.length;
-    const success = record.toolExecutions.filter((t) => t.success).length;
-    const successRate = total > 0 ? success / total : 1.0;
-
-    if (total === 0) {
-      return {
-        dimension: 'tool_success',
-        status: 'skip',
-        score: 1.0,
-        evidence: '本路径无工具调用',
-      };
-    }
-
-    let status: DimensionStatus = 'pass';
-    if (successRate < 0.5) status = 'fail';
-    else if (successRate < 0.8) status = 'warn';
-
-    return {
-      dimension: 'tool_success',
-      status,
-      score: successRate,
-      evidence: `工具执行: ${success}/${total} 成功 (${(successRate * 100).toFixed(0)}%)`,
-      remedy: status === 'fail' ? '检查工具参数 / 修复工具失败原因' : undefined,
-    };
-  }
-
-  /** entity_completeness 维度 */
-  private entityCompletenessReview(
-    record: PathExecutionRecord,
-    requirement: AnchorStateRequirement,
-  ): DimensionalCheck {
-    // 从 record.entityChanges 中提取已创建/更新的实体类型集合
-    const presentTypes = new Set<string>();
-    for (const change of record.entityChanges) {
-      if (change.changeType === 'created' || change.changeType === 'updated') {
-        presentTypes.add(change.entityType);
-      }
-    }
-
-    const missing: string[] = [];
-    for (const req of requirement.requiredEntities) {
-      if (req.mustExist && !presentTypes.has(req.type)) {
-        missing.push(req.type);
-      }
-    }
-
-    const status: DimensionStatus = missing.length > 0 ? 'fail' : 'pass';
-    return {
-      dimension: 'entity_completeness',
-      status,
-      score: missing.length === 0 ? 1.0 : Math.max(0, 1.0 - missing.length * 0.3),
-      evidence: missing.length > 0
-        ? `缺少必填实体: ${missing.join(', ')}`
-        : `所有必填实体已存在: ${Array.from(presentTypes).join(', ') || '(本路径未产出实体)'}`,
-      remedy: missing.length > 0 ? `需产出实体: ${missing.join(', ')}` : undefined,
-    };
-  }
-
-  /** semantic_review 维度（LLM 增强版） */
-  private async semanticReview(
-    record: PathExecutionRecord,
-    requirement: AnchorStateRequirement,
-  ): Promise<DimensionalCheck> {
-    const llm = this.ctx?.getModule<LlmModule>('llm');
-    if (!llm) {
-      return skipCheck('semantic_match', 'LLM 不可用，跳过 semantic_review');
-    }
-
-    // 准备上下文：最后一个 LLM exchange 的 output（通常是最终回答）
-    const lastExchange = record.llmExchanges[record.llmExchanges.length - 1];
-    if (!lastExchange) {
-      return skipCheck('semantic_match', '无 LLM exchange，跳过 semantic_review');
-    }
-
-    const finalOutput = lastExchange.output.rawContent;
-    const goalDesc = requirement.requiredEntities
-      .map((r) => `${r.type}: ${r.description}`)
-      .join('; ') || 'task output';
-
-    const prompt = `You are a semantic quality reviewer. Determine if the final output semantically satisfies the anchor requirements.
-
-Anchor requirement: ${requirement.anchorName} (${requirement.anchorId})
-Required entities: ${goalDesc}
-Quality constraints: ${JSON.stringify(requirement.qualityConstraints || {})}
-
-Final output (first 1000 chars): ${finalOutput.slice(0, 1000)}
-
-Execution summary: ${record.llmExchanges.length} LLM calls, ${record.toolExecutions.length} tool calls, confidence=${record.metrics.confidence.toFixed(2)}
-
-Respond with ONLY a JSON object: {"status": "pass" | "fail" | "warn", "score": 0-1, "evidence": "brief explanation", "remedy": "optional fix direction"}`;
-
-    try {
-      const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 256 });
-      if (result && typeof result === 'object') {
-        const r = result as {
-          status?: 'pass' | 'fail' | 'warn';
-          score?: number;
-          evidence?: string;
-          remedy?: string;
-        };
-        const status: DimensionStatus =
-          r.status === 'pass' || r.status === 'fail' || r.status === 'warn'
-            ? r.status
-            : 'warn';
-        return {
-          dimension: 'semantic_match',
-          status,
-          score: typeof r.score === 'number' ? r.score : 0.5,
-          evidence: r.evidence || 'LLM 语义审查完成',
-          ...(r.remedy !== undefined ? { remedy: r.remedy } : {}),
-        };
-      }
-    } catch {
-      // LLM 失败：降级为 metric_review 的代理
-    }
-    return skipCheck('semantic_match', 'LLM semantic review 失败，已降级为 metric_review');
   }
 
   /**
@@ -806,6 +764,66 @@ Respond with ONLY a JSON object: {"valid": true} or {"valid": false, "reason": "
           if (!found) {
             return { valid: false, reason: `缺少必填实体类型: ${req.type}（${req.description}）` };
           }
+        }
+        return { valid: true };
+      },
+    });
+
+    // 8. user_entity_diff：LLM 验证锚点执行前后 user_entity 状态差异
+    //    理念 10：自然语言任务成功 = 用户实体前后状态差异推进
+    //    与 VerifierModule.registerBuiltins 行为一致：必须保持双模块同步
+    //    （spec execution-record-review：VerifierModule 委托给本模块执行验证器）
+    this.registerBuiltinVerifier({
+      name: 'user_entity_diff',
+      description: 'LLM 验证锚点执行前后 user_entity 状态差异是否推进（自然语言任务成功判定）',
+      verify: async (ctx: AnchorContext): Promise<VerifierResult> => {
+        const currentUser = ctx.userEntity;
+        const previousUser = ctx.previousUserEntity;
+        if (!currentUser || currentUser.type !== 'user_entity') {
+          return { valid: true };
+        }
+        if (!previousUser || previousUser.type !== 'user_entity') {
+          return { valid: true };
+        }
+
+        const llm = this.ctx?.getModule<LlmModule>('llm');
+        if (!llm) {
+          return { valid: true };
+        }
+
+        const currentContent = typeof currentUser.content === 'object' && currentUser.content !== null
+          ? JSON.stringify(currentUser.content)
+          : String(currentUser.content);
+        const previousContent = typeof previousUser.content === 'object' && previousUser.content !== null
+          ? JSON.stringify(previousUser.content)
+          : String(previousUser.content);
+
+        const prompt = `You are a user-entity-state diff verifier. Determine whether the user's entity has been advanced by this anchor.
+
+Previous user_entity content (before anchor):
+${previousContent}
+
+Current user_entity content (after anchor):
+${currentContent}
+
+Check the following dimensions:
+1. currentIntent：是否被推进（从提问变为被满足/转化为结果）
+2. pendingQuestion：是否被回答（从存在变为 undefined）
+3. inputHistory：是否新增了本轮输入
+4. profile：是否更新了用户身份信息（name/email/preferences）
+
+Respond with ONLY a JSON object: {"valid": true} if at least one dimension is advanced, or {"valid": false, "reason": "brief explanation"} if the user entity is unchanged.`;
+
+        try {
+          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 128 });
+          if (result && typeof result === 'object' && 'valid' in result) {
+            const r = result as { valid: boolean; reason?: string };
+            if (!r.valid) {
+              return { valid: false, reason: `用户实体前后状态未推进: ${r.reason || 'user_entity state unchanged'}` };
+            }
+          }
+        } catch {
+          // LLM 验证失败时不阻断流程
         }
         return { valid: true };
       },

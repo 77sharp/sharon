@@ -30,6 +30,7 @@ import type {
 import { getRequiredState } from '../anchor/types.js';
 import type { LlmModule } from './llm-module.js';
 import { emitExtensionEvent } from '../flow-display.js';
+import { computeStateDiff } from '../anchor/state-diff.js';
 import { existsSync, statSync, openSync, readSync, closeSync, readdirSync, renameSync, mkdirSync } from 'node:fs';
 import { join, extname, basename, dirname } from 'node:path';
 
@@ -543,6 +544,100 @@ Respond with ONLY a JSON object: {"valid": true} or {"valid": false, "reason": "
               reason: `缺少必填实体类型: ${req.type}（${req.description}）`,
             };
           }
+        }
+        return { valid: true };
+      },
+    });
+
+    // 8. user_entity_diff：LLM 验证锚点执行前后 user_entity 状态差异
+    //    理念 10：自然语言任务成功 = 用户实体前后状态差异推进
+    //    比对 currentIntent / pendingQuestion / inputHistory / profile
+    //    LLM 不可用时跳过（与 output_quality 一致，不阻断流程）
+    this.register({
+      name: 'user_entity_diff',
+      description: 'LLM 验证锚点执行前后 user_entity 状态差异是否推进（自然语言任务成功判定）',
+      verify: async (ctx: AnchorContext): Promise<VerifierResult> => {
+        const currentUser = ctx.userEntity;
+        const previousUser = ctx.previousUserEntity;
+        if (!currentUser || currentUser.type !== 'user_entity') {
+          return { valid: true }; // 无 user_entity 时跳过（非自然语言任务）
+        }
+        if (!previousUser || previousUser.type !== 'user_entity') {
+          // 没有 previousUser 说明是首次任务或快照未开启，跳过
+          return { valid: true };
+        }
+
+        const llm = this.ctx?.getModule<LlmModule>('llm');
+        if (!llm) {
+          return { valid: true }; // LLM 不可用时跳过
+        }
+
+        const currentContent = typeof currentUser.content === 'object' && currentUser.content !== null
+          ? JSON.stringify(currentUser.content)
+          : String(currentUser.content);
+        const previousContent = typeof previousUser.content === 'object' && previousUser.content !== null
+          ? JSON.stringify(previousUser.content)
+          : String(previousUser.content);
+
+        const prompt = `You are a user-entity-state diff verifier. Determine whether the user's entity has been advanced by this anchor.
+
+Previous user_entity content (before anchor):
+${previousContent}
+
+Current user_entity content (after anchor):
+${currentContent}
+
+Check the following dimensions:
+1. currentIntent：是否被推进（从提问变为被满足/转化为结果）
+2. pendingQuestion：是否被回答（从存在变为 undefined）
+3. inputHistory：是否新增了本轮输入
+4. profile：是否更新了用户身份信息（name/email/preferences）
+
+Respond with ONLY a JSON object: {"valid": true} if at least one dimension is advanced, or {"valid": false, "reason": "brief explanation"} if the user entity is unchanged.`;
+
+        try {
+          const result = await llm.extract({ prompt, temperature: 0.1, maxTokens: 128 });
+          if (result && typeof result === 'object' && 'valid' in result) {
+            const r = result as { valid: boolean; reason?: string };
+            if (!r.valid) {
+              return { valid: false, reason: `用户实体前后状态未推进: ${r.reason || 'user_entity state unchanged'}` };
+            }
+          }
+        } catch {
+          // LLM 验证失败时不阻断流程
+        }
+        return { valid: true };
+      },
+    });
+
+    // 9. state_diff：基于 StateDiffCalculator 的通用前后状态差异验证（理念 9 治本）
+    //    比对 inputEntities + intermediateEntities 与 previousStates（如果存在），
+    //    验证 modifications/additions 至少 1 项推进。
+    //    不依赖 LLM，纯本地计算，性能高。
+    this.register({
+      name: 'state_diff',
+      description: '基于 StateDiffCalculator 验证锚点执行前后实体状态有推进（modifications/additions ≥ 1）',
+      verify: (ctx: AnchorContext): VerifierResult => {
+        // 收集当前实体的状态快照
+        const currentEntities: DataEntity[] = [
+          ...ctx.getInputEntities(),
+          ...ctx.getIntermediateEntities(),
+        ];
+        // 从 ctx 取 previousStates（如果没有则无法验证）
+        const previousStates = (ctx as unknown as { previousStates?: DataEntity[] }).previousStates;
+        if (!previousStates || !Array.isArray(previousStates)) {
+          // 无 previousStates 时不阻断（向后兼容）
+          return { valid: true };
+        }
+        // 计算 StateDiff
+        const diff = computeStateDiff(previousStates, currentEntities);
+        // 至少 1 项推进（modification 或 addition）
+        const progress = diff.modifications.length + diff.additions.length;
+        if (progress === 0) {
+          return {
+            valid: false,
+            reason: `状态无推进: ${diff.unchanged.length} unchanged, 0 modifications, 0 additions`,
+          };
         }
         return { valid: true };
       },

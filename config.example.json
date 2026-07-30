@@ -1,0 +1,30 @@
+{
+  "_comment": "Sharon 项目 config 模板（spec eliminate-string-hardcoding）。首次启动自动复制到 .sharon/config.json",
+  "api": {
+    "apiUrl": "http://127.0.0.1:7080",
+    "dashboardPort": 7890,
+    "maxTokens": 4096,
+    "contextWindowSize": 16384
+  },
+  "review": {
+    "_comment": "LLM 主导审查。useLLMReview 必须保持 true（spec eliminate-string-hardcoding Task 3 核心）",
+    "useLLMReview": true,
+    "_comment2": "refusalPatterns 已从内嵌 11 个正则迁出。LLM 主导 semantic_match 替代。",
+    "refusalPatterns": [],
+    "qualityHints": {}
+  },
+  "stream": {
+    "_comment": "默认禁用所有内嵌模式过滤（spec Task 5）。LLM 主导审查负责判断。",
+    "thinkingPatterns": [],
+    "sectionPatterns": []
+  },
+  "planner": {
+    "fileOperationKeywords": []
+  },
+  "recorder": {
+    "autoFlushThreshold": 5
+  },
+  "entityManager": {
+    "evictThreshold": 0.15
+  }
+}

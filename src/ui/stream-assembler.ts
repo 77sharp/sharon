@@ -63,35 +63,11 @@ function stripKnownThinkingTags(text: string): { stripped: string; hadTags: bool
   return { stripped: result.trim(), hadTags };
 }
 
-function isPureThinking(text: string): boolean {
-  if (!text || text.length < 10) return false;
-
-  const lines = text.split('\n');
-  let thinkingLineCount = 0;
-  let totalNonEmptyLines = 0;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    totalNonEmptyLines++;
-
-    const isThinkingLine =
-      /^(?:The user|Based on|My persona|I should|I need|I will|I don'"'"'t need|Since this|The best|Plan:|Step \d|First,|Next,|Then,|Finally,)/i.test(trimmed) ||
-      /^\d+\.\s+(?:\*\*)?[A-Z]/.test(trimmed) ||
-      /^\*{0,2}(?:Analyze|Check|Determine|Formulate|Plan|Execution|Response|Answer|Output|Result|Solution|Drafting the response|Context check|Analysis|Reasoning)\*{0,2}:/i.test(trimmed) ||
-      /^Plan:\s*$/.test(trimmed) ||
-      /^I should (?:address|respond|greet|acknowledge|use|make|proceed)/i.test(trimmed) ||
-      /^(?:This fits|This perfectly matches|This is a good approach|I will proceed|I should proceed)/i.test(trimmed);
-
-    if (isThinkingLine) thinkingLineCount++;
-  }
-
-  if (totalNonEmptyLines === 0) return false;
-
-  const ratio = thinkingLineCount / totalNonEmptyLines;
-  const hasCJKContent = hasCJK(text);
-
-  return ratio > 0.8 && !hasCJKContent;
+function isPureThinking(_text: string): boolean {
+  // spec eliminate-string-hardcoding Task 5:
+  // 内嵌 8 个英文思考行正则已移除。LLM 主导审查（ExecutionReviewer）负责判断。
+  // 此函数保留接口，默认返回 false（保留完整 LLM 输出）。
+  return false;
 }
 
 function stripThinkingContent(text: string, truncated: boolean): string {
