@@ -102,11 +102,61 @@ def fig1():
     return s
 
 
-# ============ 图2 锚点规划树示意图 ============
+# ============ 图2 子规划递归流程图 ============
 def fig2():
+    W, H = 760, 520
+    s = svg_header(W, H)
+    s += text(W/2, 28, "图2  子规划递归流程", size=15)
+    # 流程节点
+    y = 70
+    bw, bh = 320, 50
+    cx = W/2
+    # 开始
+    s += box(cx-bw/2, y, bw, bh, "开始：端点 (1a)(1b)", "", fontsize=13)
+    y += bh + 30
+    s += arrow_down(cx, y-30, y)
+    # 锚点分析
+    s += box(cx-bw/2, y, bw, bh, "情景状态锚点分析器", "分析 (1a)(1b) 两端数据实体", fontsize=12)
+    y += bh + 30
+    s += arrow_down(cx, y-30, y)
+    # 路径规划
+    s += box(cx-bw/2, y, bw, bh, "任务路线规划器", "规划 1a→1b 可实现路径", fontsize=12)
+    y += bh + 30
+    s += arrow_down(cx, y-30, y)
+    # 中间锚点判定
+    s += box(cx-bw/2, y, bw, bh, "路线锚点规划器", "判定是否新增中间锚点 2a", fontsize=12)
+    y += bh + 40
+    s += arrow_down(cx, y-40, y)
+    # 判定菱形
+    dia_w, dia_h = 180, 70
+    s += diamond(cx, y+dia_h/2, dia_w, dia_h, "需要新增锚点?")
+    dia_cy = y + dia_h/2
+    y += dia_h + 30
+    # 是分支（左：递归子规划）
+    bx_left = 120
+    s += f'  <line x1="{cx-dia_w/2}" y1="{dia_cy}" x2="{bx_left+bw/2}" y2="{dia_cy}" stroke="black" stroke-width="1.2"/>\n'
+    s += f'  <line x1="{bx_left+bw/2}" y1="{dia_cy}" x2="{bx_left+bw/2}" y2="{dia_cy+60}" stroke="black" stroke-width="1.2"/>\n'
+    s += f'  <polygon points="{bx_left+bw/2-4},{dia_cy+60-4} {bx_left+bw/2+4},{dia_cy+60-4} {bx_left+bw/2},{dia_cy+60}" fill="black"/>\n'
+    s += text(cx-dia_w/2-10, dia_cy-8, "是", size=12, anchor="end")
+    s += box(bx_left, dia_cy+60, bw, bh, "递归子规划", "(1a)(2a) 与 (2a)(1b)", fontsize=12)
+    # 否分支（右：确认可行）
+    bx_right = W - 120 - bw
+    s += f'  <line x1="{cx+dia_w/2}" y1="{dia_cy}" x2="{bx_right+bw/2}" y2="{dia_cy}" stroke="black" stroke-width="1.2"/>\n'
+    s += f'  <line x1="{bx_right+bw/2}" y1="{dia_cy}" x2="{bx_right+bw/2}" y2="{dia_cy+60}" stroke="black" stroke-width="1.2"/>\n'
+    s += f'  <polygon points="{bx_right+bw/2-4},{dia_cy+60-4} {bx_right+bw/2+4},{dia_cy+60-4} {bx_right+bw/2},{dia_cy+60}" fill="black"/>\n'
+    s += text(cx+dia_w/2+10, dia_cy-8, "否", size=12, anchor="start")
+    s += box(bx_right, dia_cy+60, bw, bh, "路径确认可行", "结束本层规划", fontsize=12)
+    # 底部说明
+    s += text(W/2, H-15, "递归直到所有路径确认可行；maxDepth=2 保证有限步终止", size=11)
+    s += svg_footer()
+    return s
+
+
+# ============ 图3 锚点规划树示意图 ============
+def fig3():
     W, H = 700, 480
     s = svg_header(W, H)
-    s += text(W/2, 28, "图2  锚点规划树（递归二分，maxDepth=2）", size=15)
+    s += text(W/2, 28, "图3  锚点规划树（递归二分，maxDepth=2）", size=15)
     # 坐标布局
     # depth1: 3a (左上), 3b (右上)
     # depth0: 2a (中上)
@@ -155,11 +205,11 @@ def fig2():
     return s
 
 
-# ============ 图3 4 步 anchor inner loop 流程图 ============
-def fig3():
+# ============ 图4 4 步 anchor inner loop 流程图 ============
+def fig4():
     W, H = 860, 440
     s = svg_header(W, H)
-    s += text(W/2, 28, "图3  锚点到锚点状态转移（4 步 anchor inner loop）", size=15)
+    s += text(W/2, 28, "图4  锚点到锚点状态转移（4 步 anchor inner loop）", size=15)
     # 4 步水平排列
     y_box = 90
     bw, bh = 160, 70
@@ -205,56 +255,6 @@ def fig3():
     s += text(x_start, y_box-15, "输入: anchorA, anchorB", size=11, anchor="start", font=FONT_EN)
     # 底部说明
     s += text(W/2, H-15, "每对锚点 (A→B) 执行一次循环；失败则受控回退到上一稳定锚点", size=11)
-    s += svg_footer()
-    return s
-
-
-# ============ 图4 子规划递归流程图 ============
-def fig4():
-    W, H = 760, 520
-    s = svg_header(W, H)
-    s += text(W/2, 28, "图4  子规划递归流程", size=15)
-    # 流程节点
-    y = 70
-    bw, bh = 320, 50
-    cx = W/2
-    # 开始
-    s += box(cx-bw/2, y, bw, bh, "开始：端点 (1a)(1b)", "", fontsize=13)
-    y += bh + 30
-    s += arrow_down(cx, y-30, y)
-    # 锚点分析
-    s += box(cx-bw/2, y, bw, bh, "情景状态锚点分析器", "分析 (1a)(1b) 两端数据实体", fontsize=12)
-    y += bh + 30
-    s += arrow_down(cx, y-30, y)
-    # 路径规划
-    s += box(cx-bw/2, y, bw, bh, "任务路线规划器", "规划 1a→1b 可实现路径", fontsize=12)
-    y += bh + 30
-    s += arrow_down(cx, y-30, y)
-    # 中间锚点判定
-    s += box(cx-bw/2, y, bw, bh, "路线锚点规划器", "判定是否新增中间锚点 2a", fontsize=12)
-    y += bh + 40
-    s += arrow_down(cx, y-40, y)
-    # 判定菱形
-    dia_w, dia_h = 180, 70
-    s += diamond(cx, y+dia_h/2, dia_w, dia_h, "需要新增锚点?")
-    dia_cy = y + dia_h/2
-    y += dia_h + 30
-    # 是分支（左：递归子规划）
-    bx_left = 120
-    s += f'  <line x1="{cx-dia_w/2}" y1="{dia_cy}" x2="{bx_left+bw/2}" y2="{dia_cy}" stroke="black" stroke-width="1.2"/>\n'
-    s += f'  <line x1="{bx_left+bw/2}" y1="{dia_cy}" x2="{bx_left+bw/2}" y2="{dia_cy+60}" stroke="black" stroke-width="1.2"/>\n'
-    s += f'  <polygon points="{bx_left+bw/2-4},{dia_cy+60-4} {bx_left+bw/2+4},{dia_cy+60-4} {bx_left+bw/2},{dia_cy+60}" fill="black"/>\n'
-    s += text(cx-dia_w/2-10, dia_cy-8, "是", size=12, anchor="end")
-    s += box(bx_left, dia_cy+60, bw, bh, "递归子规划", "(1a)(2a) 与 (2a)(1b)", fontsize=12)
-    # 否分支（右：确认可行）
-    bx_right = W - 120 - bw
-    s += f'  <line x1="{cx+dia_w/2}" y1="{dia_cy}" x2="{bx_right+bw/2}" y2="{dia_cy}" stroke="black" stroke-width="1.2"/>\n'
-    s += f'  <line x1="{bx_right+bw/2}" y1="{dia_cy}" x2="{bx_right+bw/2}" y2="{dia_cy+60}" stroke="black" stroke-width="1.2"/>\n'
-    s += f'  <polygon points="{bx_right+bw/2-4},{dia_cy+60-4} {bx_right+bw/2+4},{dia_cy+60-4} {bx_right+bw/2},{dia_cy+60}" fill="black"/>\n'
-    s += text(cx+dia_w/2+10, dia_cy-8, "否", size=12, anchor="start")
-    s += box(bx_right, dia_cy+60, bw, bh, "路径确认可行", "结束本层规划", fontsize=12)
-    # 底部说明
-    s += text(W/2, H-15, "递归直到所有路径确认可行；maxDepth=2 保证有限步终止", size=11)
     s += svg_footer()
     return s
 
